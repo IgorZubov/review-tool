@@ -88,5 +88,10 @@ jobs:
         run: |
           cd dist
           sha256sum *.tar.gz > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" *.tar.gz SHA256SUMS \
-            --repo "$GITHUB_REPOSITORY" --title "rt $GITHUB_REF_NAME" --generate-notes
+          # A release created in the web UI (which also creates the tag) gets the binaries attached.
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" *.tar.gz SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" *.tar.gz SHA256SUMS \
+              --repo "$GITHUB_REPOSITORY" --title "rt $GITHUB_REF_NAME" --generate-notes
+          fi
