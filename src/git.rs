@@ -1,0 +1,295 @@
+//! Thin wrapper around the `git` command line.
+
+use anyhow::{Context, Result, bail};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::diff::{self, FileDiff};
+
+/// The well-known hash of git's empty tree, used as the "old" side of a root commit.
+pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// Files bigger than this are not loaded for display.
+const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Side {
+    Rev(String),
+    Index,
+    WorkTree,
+}
+
+/// What is being compared.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Source {
+    pub old: Side,
+    pub new: Side,
+    pub label: String,
+}
+
+impl Source {
+    pub fn all() -> Self {
+        Source {
+            old: Side::Rev("HEAD".into()), new: Side::WorkTree, label: "all changes (HEAD → working tree)".into()
+        }
+    }
+    pub fn staged() -> Self {
+        Source { old: Side::Rev("HEAD".into()), new: Side::Index, label: "staged (HEAD → index)".into() }
+    }
+    pub fn unstaged() -> Self {
+        Source { old: Side::Index, new: Side::WorkTree, label: "unstaged (index → working tree)".into() }
+    }
+    pub fn includes_untracked(&self) -> bool {
+        self.new == Side::WorkTree
+    }
+}
+
+pub struct Repo {
+    pub root: PathBuf,
+    has_head: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Commit {
+    pub hash: String,
+    pub short: String,
+    pub subject: String,
+    pub author: String,
+    pub when: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct GrepHit {
+    pub path: String,
+    pub line: u32,
+    pub text: String,
+}
+
+impl Repo {
+    pub fn discover(start: &Path) -> Result<Repo> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(start)
+            .args(["rev-parse", "--show-toplevel"])
+            .output()
+            .context("failed to run git; is it installed?")?;
+        if !out.status.success() {
+            bail!("not a git repository: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        let root = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        let mut repo = Repo { root, has_head: false };
+        repo.has_head = repo.rev_exists("HEAD");
+        Ok(repo)
+    }
+
+    fn cmd(&self) -> Command {
+        let mut c = Command::new("git");
+        c.current_dir(&self.root).args(["-c", "core.quotePath=false", "--no-pager"]).env("GIT_OPTIONAL_LOCKS", "0");
+        c
+    }
+
+    pub fn run(&self, args: &[&str]) -> Result<Vec<u8>> {
+        let out = self.cmd().args(args).output().with_context(|| format!("git {}", args.join(" ")))?;
+        if !out.status.success() {
+            bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(out.stdout)
+    }
+
+    pub fn rev_exists(&self, rev: &str) -> bool {
+        self.cmd()
+            .args(["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    /// Replace HEAD with the empty tree in a repository without commits.
+    fn resolve_rev(&self, rev: &str) -> String {
+        if rev == "HEAD" && !self.has_head { EMPTY_TREE.to_string() } else { rev.to_string() }
+    }
+
+    /// Build a source from a user-provided spec: "abc123" (a single commit),
+    /// "A..B", "A...B" (changes on B since the merge base).
+    pub fn source_from_spec(&self, spec: &str) -> Result<Source> {
+        if let Some((a, b)) = spec.split_once("...") {
+            let a = if a.is_empty() { "HEAD" } else { a };
+            let b = if b.is_empty() { "HEAD" } else { b };
+            let base = String::from_utf8_lossy(&self.run(&["merge-base", a, b])?).trim().to_string();
+            return Ok(Source { old: Side::Rev(base), new: Side::Rev(b.into()), label: spec.into() });
+        }
+        if let Some((a, b)) = spec.split_once("..") {
+            let a = if a.is_empty() { "HEAD" } else { a };
+            let b = if b.is_empty() { "HEAD" } else { b };
+            for r in [a, b] {
+                if !self.rev_exists(r) {
+                    bail!("unknown revision: {r}");
+                }
+            }
+            return Ok(Source { old: Side::Rev(a.into()), new: Side::Rev(b.into()), label: spec.into() });
+        }
+        if !self.rev_exists(spec) {
+            bail!("unknown revision: {spec}");
+        }
+        Ok(self.commit_source(spec))
+    }
+
+    /// Changes introduced by a single commit.
+    pub fn commit_source(&self, rev: &str) -> Source {
+        let parent = format!("{rev}^");
+        let old = if self.rev_exists(&parent) { parent } else { EMPTY_TREE.to_string() };
+        let subject = self
+            .run(&["log", "-1", "--format=%h %s", rev])
+            .map(|o| String::from_utf8_lossy(&o).trim().to_string())
+            .unwrap_or_else(|_| rev.to_string());
+        Source { old: Side::Rev(old), new: Side::Rev(rev.into()), label: format!("commit {subject}") }
+    }
+
+    /// Working tree (with uncommitted changes) compared to a base revision.
+    pub fn base_source(&self, base: &str) -> Result<Source> {
+        if !self.rev_exists(base) {
+            bail!("unknown revision: {base}");
+        }
+        Ok(Source { old: Side::Rev(base.into()), new: Side::WorkTree, label: format!("{base} → working tree") })
+    }
+
+    pub fn load_changes(&self, src: &Source, context: u32) -> Result<Vec<FileDiff>> {
+        let ctx = format!("-U{context}");
+        let mut args: Vec<String> =
+            ["diff", "--no-color", "--no-ext-diff", "--no-relative", "-M", "--src-prefix=a/", "--dst-prefix=b/"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+        args.push(ctx);
+        match (&src.old, &src.new) {
+            (Side::Rev(a), Side::WorkTree) => args.push(self.resolve_rev(a)),
+            (Side::Rev(a), Side::Index) => {
+                args.push("--cached".into());
+                args.push(self.resolve_rev(a));
+            }
+            (Side::Index, Side::WorkTree) => {}
+            (Side::Rev(a), Side::Rev(b)) => {
+                args.push(self.resolve_rev(a));
+                args.push(self.resolve_rev(b));
+            }
+            (o, n) => bail!("unsupported comparison {o:?} → {n:?}"),
+        }
+        args.push("--".into());
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = self.run(&argv)?;
+        let mut files = diff::parse(&out);
+
+        if src.includes_untracked() {
+            let out = self.run(&["ls-files", "--others", "--exclude-standard", "-z"])?;
+            for p in out.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+                let path = String::from_utf8_lossy(p).into_owned();
+                let content = self.read_worktree(&path);
+                files.push(diff::untracked(&path, content.as_deref()));
+            }
+        }
+        files.sort_by(|a, b| a.path().cmp(b.path()));
+        Ok(files)
+    }
+
+    fn read_worktree(&self, path: &str) -> Option<String> {
+        let full = self.root.join(path);
+        let meta = std::fs::metadata(&full).ok()?;
+        if !meta.is_file() || meta.len() as usize > MAX_FILE_BYTES {
+            return None;
+        }
+        let bytes = std::fs::read(full).ok()?;
+        to_text(bytes)
+    }
+
+    /// Content of a file on the given side; None if it does not exist or is binary.
+    pub fn read_file(&self, side: &Side, path: &str) -> Option<String> {
+        match side {
+            Side::WorkTree => self.read_worktree(path),
+            Side::Index => self.run(&["show", &format!(":{path}")]).ok().and_then(to_text),
+            Side::Rev(r) => {
+                let r = self.resolve_rev(r);
+                if r == EMPTY_TREE {
+                    return None;
+                }
+                self.run(&["show", &format!("{r}:{path}")]).ok().and_then(to_text)
+            }
+        }
+    }
+
+    pub fn log(&self, n: usize) -> Result<Vec<Commit>> {
+        if !self.has_head {
+            return Ok(Vec::new());
+        }
+        let out = self.run(&["log", &format!("-n{n}"), "--format=%H%x1f%h%x1f%s%x1f%an%x1f%ar%x1e"])?;
+        let text = String::from_utf8_lossy(&out);
+        Ok(text
+            .split('\x1e')
+            .filter_map(|rec| {
+                let rec = rec.trim_start_matches('\n');
+                let mut f = rec.split('\x1f');
+                Some(Commit {
+                    hash: f.next().filter(|s| !s.is_empty())?.to_string(),
+                    short: f.next()?.to_string(),
+                    subject: f.next()?.to_string(),
+                    author: f.next()?.to_string(),
+                    when: f.next()?.trim().to_string(),
+                })
+            })
+            .collect())
+    }
+
+    /// All whole-word occurrences of `word` on the given side.
+    pub fn grep_word(&self, side: &Side, word: &str, limit: usize) -> Result<Vec<GrepHit>> {
+        let mut args: Vec<String> = ["grep", "-n", "-I", "-w", "-F", "--null", "--no-color", "--full-name"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut prefix = String::new();
+        match side {
+            Side::WorkTree => args.push("--untracked".into()),
+            Side::Index => args.push("--cached".into()),
+            Side::Rev(_) => {}
+        }
+        args.push("-e".into());
+        args.push(word.into());
+        if let Side::Rev(r) = side {
+            let r = self.resolve_rev(r);
+            prefix = format!("{r}:");
+            args.push(r);
+        }
+        args.push("--".into());
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = self.cmd().args(&argv).output()?;
+        // Exit code 1 means "no match".
+        if !out.status.success() && out.status.code() != Some(1) {
+            bail!("git grep: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut hits = Vec::new();
+        for line in text.lines() {
+            let mut parts = line.splitn(3, '\0');
+            let (Some(p), Some(n), Some(t)) = (parts.next(), parts.next(), parts.next()) else { continue };
+            let p = p.strip_prefix(&prefix).unwrap_or(p);
+            let Ok(n) = n.parse::<u32>() else { continue };
+            hits.push(GrepHit { path: p.to_string(), line: n, text: t.to_string() });
+            if hits.len() >= limit {
+                break;
+            }
+        }
+        Ok(hits)
+    }
+}
+
+fn to_text(bytes: Vec<u8>) -> Option<String> {
+    if bytes.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let probe = &bytes[..bytes.len().min(8000)];
+    if probe.contains(&0) {
+        return None;
+    }
+    Some(match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    })
+}

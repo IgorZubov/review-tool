@@ -1,0 +1,122 @@
+# rt — a fast terminal review tool for git changes
+
+`rt` is a small keyboard-driven TUI, written in Rust, for reviewing what changed in a git
+repository: the file list, syntax-highlighted diffs, full-file views and quick jumps to
+symbol definitions and usages. It was built for reviewing the output of coding agents
+such as Claude Code, but works for any git change set.
+
+```
+ rt  my-repo │ all changes (HEAD → working tree) │ 5 files +8 -4 │ reviewed 1/5 │ ctx 3
+╭ Files 5/5 ─────────────────────╮╭ src/diff.rs [diff] Rust L310 ───────────────────────────╮
+│✓ M a.py                   +2 -0││         │@@ -307,8 +307,8 @@ pub fn parse(output: ...  │
+│  D gone.txt               +0 -1││307 307  │            let mut parts = rest.split_wh...  │
+│  M src/diff.rs            +3 -3││310     -│            let (os, ol) = parse_range(old);  │
+│  ? src/extra.rs           +3 -0││    310 +│            let (os, ol) = parse_hunk_range(..│
+│  R src/syms.rs            +0 -0││312 312  │            old_no = os;                      │
+╰────────────────────────────────╯╰─────────────────────────────────────────────────────────╯
+ j/k move  }/{ change  J/K file  v full file  w/b word  gd definition  gr usages  ? help
+```
+
+## Features
+
+- **File list** with status (`M`, `A`, `D`, `R`, `?` for untracked), `+/-` counts and a filter.
+- **Diff view** with old/new line numbers, tinted added/removed lines and syntax highlighting
+  picked from the file type (about 200 languages via syntect and bat's syntax set).
+- **Full-file view** (`v`): the whole file at the same line, with changed lines marked.
+- **Go to definition / find usages** (`gd` / `gr`) of the identifier under the cursor, with a
+  jump list (`Ctrl-o` goes back).
+- **Several comparisons**: all uncommitted changes, staged, unstaged, a single commit, a range,
+  or "everything since branch X". A commit picker (`c`) is built in.
+- **Reviewed marks** (`x` / `Space`) are saved in `.git/rt-reviewed`. A mark is cleared
+  automatically when the file's diff changes again, so new edits never slip through.
+- **Watch mode** (`--watch`): refreshes on its own while an agent is still editing.
+- Open the file in `$EDITOR` at the cursor line (`e`), copy `path:line` to the clipboard (`y`).
+- Fast: it uses the `git` CLI (respecting your config), and highlighting is lazy and chunked,
+  so a 35,000-line file opens in about 50 ms.
+
+## Install
+
+Requirements: `git`, a recent stable Rust toolchain, and a C compiler (the regex engine
+oniguruma is built from source).
+
+```sh
+cargo install --path .          # installs the `rt` binary into ~/.cargo/bin
+# or
+cargo build --release && cp target/release/rt ~/.local/bin/
+```
+
+## Usage
+
+```sh
+rt                  # all uncommitted changes (HEAD → working tree, incl. untracked)
+rt -s               # staged only
+rt -u               # unstaged only
+rt -b main          # everything since main, including uncommitted work
+rt HEAD             # the last commit
+rt abc123           # a specific commit
+rt main..feature    # a range;  main...feature = changes on feature since the merge base
+rt -w               # auto-refresh while files change (every 2 s; --watch=0.5 for faster)
+rt -U 10            # 10 lines of context
+rt --theme Nord     # see --list-themes
+```
+
+## Keys
+
+Press `?` inside the app for the full list.
+
+| Where        | Key                           | Action                                              |
+|--------------|-------------------------------|-----------------------------------------------------|
+| anywhere     | `q`                           | quit                                                |
+|              | `Tab`                         | switch focus between file list and diff             |
+|              | `J` / `K`                     | next / previous file                                |
+|              | `x`                           | mark reviewed and jump to the next unreviewed file  |
+|              | `m`                           | cycle mode: all → staged → unstaged                 |
+|              | `c`                           | pick a commit to review                             |
+|              | `r`                           | refresh                                             |
+|              | `+` / `-`                     | more / less context                                 |
+|              | `z`                           | hide the file list (zoom)                           |
+|              | `e`                           | open in `$EDITOR` at the cursor line                |
+|              | `y`                           | copy `path:line` (OSC 52)                           |
+|              | `Ctrl-o` / `Backspace`        | jump back                                           |
+| file list    | `j` `k` `g` `G`               | move                                                |
+|              | `Enter` / `l`                 | open the diff                                       |
+|              | `Space`                       | toggle reviewed                                     |
+|              | `/`                           | filter by path                                      |
+| diff / file  | `j` `k` `Ctrl-d` `Ctrl-u`     | move                                                |
+|              | `gg` / `G`                    | top / bottom                                        |
+|              | `}` / `{` (or `]` / `[`)      | next / previous change, continuing into the next file |
+|              | `v` / `Enter`                 | toggle diff ↔ full file at the same line            |
+|              | `w` / `b`                     | select next / previous identifier on the line       |
+|              | `gd` (or `d`)                 | go to definition                                    |
+|              | `gr` (or `u`)                 | find usages                                         |
+|              | `/`, `n` / `N`, `*`           | search, next / previous, search the identifier      |
+|              | `H` / `L`, `←` / `→`, `0`     | horizontal scroll                                   |
+|              | `h` / `Esc`                   | back to the file list                               |
+
+## How "go to definition" works
+
+`rt` has no language servers. It runs `git grep -w` on the version under review (the working
+tree, the index or the commit) for the selected identifier, then sorts out the definitions with
+patterns for common declaration syntax: `fn`, `def`, `func`, `class`, `struct`, `interface`,
+`const`/`let`, Go methods, C-style function heads, JS methods and arrow functions, shell
+functions and more. It is fast and works for any language, but it is a heuristic. If exactly
+one definition is found, `rt` jumps straight to it. Otherwise it shows a list.
+
+## Layout of the code
+
+| File               | Purpose                                                        |
+|--------------------|----------------------------------------------------------------|
+| `src/main.rs`      | CLI parsing, terminal setup, event loop, editor/clipboard      |
+| `src/git.rs`       | running `git`: diffs, untracked files, file contents, grep, log |
+| `src/diff.rs`      | unified diff parser                                            |
+| `src/highlight.rs` | lazy, chunked syntax highlighting                              |
+| `src/symbols.rs`   | identifier extraction and definition heuristics                |
+| `src/app.rs`       | state, documents, navigation, key handling                     |
+| `src/ui.rs`        | rendering with ratatui                                         |
+
+## Ideas for later
+
+- Side-by-side diff layout
+- Intra-line (word-level) change highlighting
+- Optional LSP or ctags back end for exact definitions
+- Staging or reverting hunks from the UI
