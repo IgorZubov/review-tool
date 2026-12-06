@@ -39,13 +39,55 @@ such as Claude Code, but works for any git change set.
 
 ## Install
 
-Requirements: `git`, a recent stable Rust toolchain, and a C compiler (the regex engine
-oniguruma is built from source).
+### One line, prebuilt binary (Linux x86_64/arm64, macOS Intel/Apple Silicon)
 
 ```sh
-cargo install --path .          # installs the `rt` binary into ~/.cargo/bin
-# or
-cargo build --release && cp target/release/rt ~/.local/bin/
+curl -fsSL https://raw.githubusercontent.com/IgorZubov/review-tool/HEAD/install.sh | sh
+```
+
+While the repository is **private**, GitHub needs a token for both the script and the
+binary. With the GitHub CLI logged in:
+
+```sh
+export GITHUB_TOKEN=$(gh auth token)
+curl -fsSL -H "Authorization: token $GITHUB_TOKEN" \
+  https://raw.githubusercontent.com/IgorZubov/review-tool/HEAD/install.sh | sh
+```
+
+The script puts `rt` in `~/.local/bin` and tells you if that folder is not on your `PATH`.
+Run it again to update. You can change its behaviour with these variables:
+
+| Variable          | Effect                                                    |
+|-------------------|-----------------------------------------------------------|
+| `RT_VERSION`      | install a specific release, e.g. `v0.1.0` (default: latest) |
+| `RT_INSTALL_DIR`  | install somewhere else, e.g. `/usr/local/bin`             |
+| `RT_FROM_SOURCE=1`| build with cargo instead of downloading a binary         |
+
+On other platforms, or when there is no release yet, the script falls back to building
+from source with cargo.
+
+### With cargo, without cloning
+
+Needs a recent stable Rust toolchain and a C compiler (the oniguruma regex library is
+built from source):
+
+```sh
+cargo install --locked --git https://github.com/IgorZubov/review-tool   # → ~/.cargo/bin/rt
+```
+
+### From a checkout
+
+```sh
+cargo install --locked --path .
+```
+
+### Publishing a release (maintainers)
+
+The `release` workflow builds static Linux (musl) and macOS binaries and attaches them to a
+GitHub release whenever a `v*` tag is pushed. The tag must match the version in `Cargo.toml`:
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
 ```
 
 ## Usage
