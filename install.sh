@@ -64,7 +64,7 @@ detect_target() {
 
 install_from_source() {
     have cargo || die "no prebuilt binary for this platform and cargo is not installed (https://rustup.rs)"
-    say "building from source with cargo (needs git and a C compiler)…"
+    say "building from source with cargo (needs git and a C compiler)..."
     if [ -n "$TOKEN" ]; then
         url="https://x-access-token:$TOKEN@github.com/$REPO"
     else
@@ -87,7 +87,7 @@ install_binary() {
     else
         release_url="$API/releases/tags/$VERSION"
     fi
-    say "looking up $VERSION release of $REPO…"
+    say "looking up ${VERSION} release of ${REPO}..."
     json=$(fetch "$release_url" 2>/dev/null) || return 1
     tag=$(printf '%s' "$json" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n1)
     # The asset's API URL works for public and private repositories alike.
@@ -97,7 +97,7 @@ install_binary() {
 
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    say "downloading $asset ($tag)…"
+    say "downloading ${asset} (${tag})..."
     fetch "$asset_api" application/octet-stream >"$tmp/$asset" || die "download failed"
     tar -xzf "$tmp/$asset" -C "$tmp"
     [ -f "$tmp/rt" ] || die "archive does not contain rt"
@@ -116,7 +116,7 @@ main() {
         install_from_source
     fi
 
-    say "installed: $("$INSTALL_DIR/rt" --version) → $INSTALL_DIR/rt"
+    say "installed: $("$INSTALL_DIR/rt" --version) -> ${INSTALL_DIR}/rt"
     case ":$PATH:" in
         *":$INSTALL_DIR:"*) say "run 'rt' inside any git repository" ;;
         *)
