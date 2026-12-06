@@ -35,6 +35,7 @@ WHAT TO REVIEW (default: all uncommitted changes, HEAD → working tree, incl. u
 OPTIONS:
     -U, --context <N>     lines of diff context (default 3)
     -C <DIR>              run as if started in DIR
+    -S, --split           start in side-by-side view (toggle with s)
     -w, --watch[=SECS]    auto-refresh when the changes are modified (default every 2s)
         --theme <NAME>    syntax theme (default: \"Monokai Extended\")
         --list-themes     print available themes
@@ -55,6 +56,7 @@ struct Args {
     watch: Option<Duration>,
     theme: String,
     highlight: bool,
+    split: bool,
 }
 
 fn parse_args() -> Result<Option<Args>> {
@@ -68,6 +70,7 @@ fn parse_args() -> Result<Option<Args>> {
         watch: None,
         theme: highlight::DEFAULT_THEME.to_string(),
         highlight: true,
+        split: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -95,6 +98,7 @@ fn parse_args() -> Result<Option<Args>> {
             "-w" | "--watch" => a.watch = Some(Duration::from_secs(2)),
             "--theme" => a.theme = value(&arg)?,
             "--no-highlight" => a.highlight = false,
+            "-S" | "--split" | "--side-by-side" => a.split = true,
             s if s.starts_with("--watch=") => a.watch = Some(Duration::from_secs_f64(s[8..].parse::<f64>()?.max(0.2))),
             s if s.starts_with("--theme=") => a.theme = s[8..].to_string(),
             s if s.starts_with("--context=") => a.context = s[10..].parse()?,
@@ -135,6 +139,7 @@ fn run() -> Result<()> {
     };
     let hl = Highlighter::new(&args.theme, args.highlight).map_err(anyhow::Error::msg)?;
     let mut app = App::new(repo, hl, source, args.context)?;
+    app.split = args.split;
 
     let mut terminal = ratatui::init();
     let res = event_loop(&mut terminal, &mut app, args.watch);
@@ -169,14 +174,16 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App, watch: Opt
             }
         }
         if let Some(w) = watch
-            && last_watch.elapsed() >= w && app.input.is_none() {
-                last_watch = Instant::now();
-                match app.reload(false) {
-                    Ok(true) => app.info("changes detected — refreshed"),
-                    Ok(false) => {}
-                    Err(e) => app.error(e.to_string()),
-                }
+            && last_watch.elapsed() >= w
+            && app.input.is_none()
+        {
+            last_watch = Instant::now();
+            match app.reload(false) {
+                Ok(true) => app.info("changes detected — refreshed"),
+                Ok(false) => {}
+                Err(e) => app.error(e.to_string()),
             }
+        }
         if let Some((path, line)) = app.editor_request.take() {
             let full = app.repo.root.join(&path);
             let mut stdout = std::io::stdout();

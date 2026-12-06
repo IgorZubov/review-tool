@@ -7,7 +7,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
-use crate::app::{App, Doc, Focus, Input, PickItem, Popup, Row, find_all_ci};
+use crate::app::{App, Doc, Focus, Half, Input, PickItem, Popup, Split, find_all_ci};
 use crate::diff::{LineKind, Status};
 use crate::highlight::Highlighter;
 
@@ -194,7 +194,13 @@ fn draw_doc(f: &mut Frame, app: &mut App, area: Rect) {
 
     let line_info =
         doc.rows.get(pane.cursor).and_then(|r| r.new_no.or(r.old_no)).map(|n| format!(" L{n}")).unwrap_or_default();
-    let kind = if doc.is_file { "file" } else { "diff" };
+    let kind = if doc.is_file {
+        "file"
+    } else if doc.split {
+        "split"
+    } else {
+        "diff"
+    };
     let title = Line::from(vec![
         Span::styled(format!(" {} ", doc.path), Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
         Span::styled(format!("[{kind}] {}{} ", doc.lang, line_info), Style::default().fg(DIM)),
@@ -252,6 +258,13 @@ fn render_rows(
         let y = area.y + i as u16;
         let Some(row) = doc.rows.get(idx) else { break };
         let is_cur = idx == cursor;
+        if let Some(sp) = &row.split {
+            let ctx = SplitCtx { hl, doc, hscroll, focused, search, wo, wn };
+            // The selected identifier lives in the half that `row.text` mirrors.
+            let w = if is_cur { word.as_ref().map(|(_, a, b)| (*a, *b)) } else { None };
+            render_split(buf, Rect { x: area.x, y, width: area.width, height: 1 }, sp, is_cur, w, &ctx);
+            continue;
+        }
         let bg = match (row.kind, is_cur) {
             (LineKind::Add, false) => ADD_BG,
             (LineKind::Del, false) => DEL_BG,
@@ -300,22 +313,117 @@ fn render_rows(
                 overlays.push((a, b, Style::default().bg(YELLOW).fg(Color::Black)));
             }
         }
-        if is_cur
-            && let Some((_, a, b)) = &word {
-                overlays.push((
-                    *a,
-                    *b,
-                    Style::default().add_modifier(Modifier::UNDERLINED | Modifier::BOLD).bg(Color::Rgb(90, 90, 130)),
-                ));
-            }
+        if is_cur && let Some((_, a, b)) = &word {
+            overlays.push((
+                *a,
+                *b,
+                Style::default().add_modifier(Modifier::UNDERLINED | Modifier::BOLD).bg(Color::Rgb(90, 90, 130)),
+            ));
+        }
         let pieces = doc.highlighted(hl, row);
-        spans.extend(text_spans(row, pieces.as_deref(), &overlays, hscroll));
+        spans.extend(text_spans(row.kind, &row.text, pieces.as_deref(), &overlays, hscroll));
         buf.set_line(area.x, y, &Line::from(spans), area.width);
     }
 }
 
-fn base_style(row: &Row) -> Style {
-    match row.kind {
+struct SplitCtx<'a> {
+    hl: &'a Highlighter,
+    doc: &'a Doc,
+    hscroll: usize,
+    focused: bool,
+    search: Option<&'a str>,
+    wo: usize,
+    wn: usize,
+}
+
+const FILLER_BG: Color = Color::Rgb(26, 26, 32);
+const DIVIDER: Color = Color::Rgb(60, 62, 74);
+
+/// One side-by-side row: old half | new half.
+fn render_split(buf: &mut Buffer, rect: Rect, sp: &Split, is_cur: bool, word: Option<(usize, usize)>, ctx: &SplitCtx) {
+    let left_w = rect.width.saturating_sub(1) / 2;
+    let right_x = rect.x + left_w + 1;
+    let right_w = rect.width.saturating_sub(left_w + 1);
+    let word_on_right = sp.right.is_some();
+    render_half(
+        buf,
+        Rect { x: rect.x, width: left_w, ..rect },
+        sp.left.as_ref(),
+        ctx.wo,
+        is_cur,
+        if word_on_right { None } else { word },
+        ctx,
+    );
+    buf.set_string(rect.x + left_w, rect.y, "┃", Style::default().fg(DIVIDER));
+    render_half(
+        buf,
+        Rect { x: right_x, width: right_w, ..rect },
+        sp.right.as_ref(),
+        ctx.wn,
+        is_cur,
+        if word_on_right { word } else { None },
+        ctx,
+    );
+}
+
+fn render_half(
+    buf: &mut Buffer,
+    rect: Rect,
+    half: Option<&Half>,
+    num_w: usize,
+    is_cur: bool,
+    word: Option<(usize, usize)>,
+    ctx: &SplitCtx,
+) {
+    let cur_bg = if ctx.focused { CUR_BG } else { CUR_BG_DIM };
+    let Some(h) = half else {
+        // Nothing on this side: hatched filler keeps both sides aligned.
+        buf.set_style(rect, Style::default().bg(if is_cur { CUR_BG_DIM } else { FILLER_BG }));
+        let fill: String = "╱".repeat(rect.width as usize);
+        buf.set_string(rect.x, rect.y, fill, Style::default().fg(Color::Rgb(44, 44, 54)));
+        return;
+    };
+    let bg = match (h.kind, is_cur) {
+        (LineKind::Add, false) => ADD_BG,
+        (LineKind::Del, false) => DEL_BG,
+        (LineKind::Add, true) => ADD_CUR,
+        (LineKind::Del, true) => DEL_CUR,
+        (_, true) => cur_bg,
+        _ => Color::Reset,
+    };
+    buf.set_style(rect, Style::default().bg(bg));
+    let (sign, sign_style, num_fg) = match h.kind {
+        LineKind::Add => ("+", Style::default().fg(GREEN).add_modifier(Modifier::BOLD), GREEN),
+        LineKind::Del => ("-", Style::default().fg(RED).add_modifier(Modifier::BOLD), RED),
+        _ if is_cur && ctx.focused => ("▶", Style::default().fg(ACCENT), GUTTER),
+        _ => (" ", Style::default(), GUTTER),
+    };
+    let num = h.no.map(|n| format!("{n:>num_w$} ")).unwrap_or_else(|| " ".repeat(num_w + 1));
+    let mut spans = vec![
+        Span::styled(num, Style::default().fg(num_fg)),
+        Span::styled(sign, sign_style),
+        Span::styled("│", Style::default().fg(DIVIDER)),
+    ];
+    let mut overlays: Vec<(usize, usize, Style)> = Vec::new();
+    if let Some(q) = ctx.search {
+        for (a, b) in find_all_ci(&h.text, q) {
+            overlays.push((a, b, Style::default().bg(YELLOW).fg(Color::Black)));
+        }
+    }
+    if let Some((a, b)) = word {
+        overlays.push((
+            a,
+            b,
+            Style::default().add_modifier(Modifier::UNDERLINED | Modifier::BOLD).bg(Color::Rgb(90, 90, 130)),
+        ));
+    }
+    let pieces = ctx.doc.highlighted_at(ctx.hl, h.hl);
+    spans.extend(text_spans(h.kind, &h.text, pieces.as_deref(), &overlays, ctx.hscroll));
+    buf.set_line(rect.x, rect.y, &Line::from(spans), rect.width);
+}
+
+fn base_style(kind: LineKind) -> Style {
+    match kind {
         LineKind::Add => Style::default().fg(GREEN),
         LineKind::Del => Style::default().fg(RED),
         LineKind::Hunk => Style::default().fg(HUNK_FG),
@@ -327,17 +435,18 @@ fn base_style(row: &Row) -> Style {
 /// Turn a row into spans, applying syntax colors, overlays (byte ranges) and
 /// horizontal scrolling (in chars).
 fn text_spans(
-    row: &Row,
+    kind: LineKind,
+    text: &str,
     hl: Option<&[(Style, String)]>,
     overlays: &[(usize, usize, Style)],
     hscroll: usize,
 ) -> Vec<Span<'static>> {
-    let base = base_style(row);
+    let base = base_style(kind);
     let plain;
     let pieces: &[(Style, String)] = match hl {
         Some(hl) => hl,
         None => {
-            plain = vec![(Style::default(), row.text.clone())];
+            plain = vec![(Style::default(), text.to_string())];
             &plain
         }
     };
@@ -407,6 +516,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("}/{", "change"),
                 ("J/K", "file"),
                 ("v", "full file"),
+                ("s", "split"),
                 ("w/b", "word"),
                 ("gd", "definition"),
                 ("gr", "usages"),
@@ -462,6 +572,7 @@ const HELP: &[(&str, &str)] = &[
     ("h / Esc", "back to file list"),
     ("H / L, ← / →, 0", "scroll horizontally, reset"),
     ("v / Enter", "toggle diff ↔ full file at the same line"),
+    ("s", "toggle side-by-side (split) ↔ unified diff"),
     ("w / b", "select next / previous identifier on the line"),
     ("gd  (or d)", "go to definition of the selected identifier"),
     ("gr  (or u)", "find usages of the selected identifier"),

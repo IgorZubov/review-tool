@@ -21,11 +21,34 @@ pub struct Row {
     pub hl: Option<(usize, usize)>,
     /// File view only: lines were deleted right above this one.
     pub removed_above: bool,
+    /// Side-by-side view: the old (left) and new (right) halves of this row.
+    /// `text`/`hl` above mirror the right half when present, else the left.
+    pub split: Option<Box<Split>>,
+}
+
+pub struct Half {
+    pub kind: LineKind,
+    pub no: Option<u32>,
+    pub text: String,
+    pub hl: Option<(usize, usize)>,
+}
+
+pub struct Split {
+    pub left: Option<Half>,
+    pub right: Option<Half>,
 }
 
 impl Row {
     fn meta(text: impl Into<String>) -> Row {
-        Row { kind: LineKind::Meta, old_no: None, new_no: None, text: text.into(), hl: None, removed_above: false }
+        Row {
+            kind: LineKind::Meta,
+            old_no: None,
+            new_no: None,
+            text: text.into(),
+            hl: None,
+            removed_above: false,
+            split: None,
+        }
     }
     fn is_change(&self) -> bool {
         matches!(self.kind, LineKind::Add | LineKind::Del) || self.removed_above
@@ -35,7 +58,11 @@ impl Row {
 impl Doc {
     /// Syntax-highlighted pieces for a row, computed on first use.
     pub fn highlighted(&self, hl: &Highlighter, row: &Row) -> Option<HlLine> {
-        let (s, i) = row.hl?;
+        self.highlighted_at(hl, row.hl)
+    }
+
+    pub fn highlighted_at(&self, hl: &Highlighter, at: Option<(usize, usize)>) -> Option<HlLine> {
+        let (s, i) = at?;
         hl.line(&mut self.streams.get(s)?.borrow_mut(), i)
     }
 }
@@ -44,6 +71,7 @@ pub struct Doc {
     pub rows: Vec<Row>,
     pub streams: Vec<RefCell<Stream>>,
     pub is_file: bool,
+    pub split: bool,
     pub path: String,
     pub lang: String,
 }
@@ -121,6 +149,7 @@ pub struct App {
     pub message: Option<(String, bool)>,
     pending: Option<char>,
     pub show_files: bool,
+    pub split: bool,
     pub view_h: usize,
     pub quit: bool,
     pub editor_request: Option<(String, u32)>,
@@ -162,6 +191,7 @@ impl App {
             message: None,
             pending: None,
             show_files: true,
+            split: false,
             view_h: 20,
             quit: false,
             editor_request: None,
@@ -189,9 +219,10 @@ impl App {
         self.back.clear();
         self.apply_filter();
         if let Some(p) = sel_path
-            && let Some(pos) = self.visible.iter().position(|&i| self.files[i].path() == p) {
-                self.file_sel = pos;
-            }
+            && let Some(pos) = self.visible.iter().position(|&i| self.files[i].path() == p)
+        {
+            self.file_sel = pos;
+        }
         self.file_sel = self.file_sel.min(self.visible.len().saturating_sub(1));
         match old_pane {
             Some(Pane { target: Target::File { path, side }, cursor, scroll, .. }) => {
@@ -203,11 +234,12 @@ impl App {
             Some(old) => {
                 self.select_current_file();
                 if let Some(p) = self.pane.as_mut()
-                    && old.target == p.target {
-                        p.cursor = old.cursor;
-                        p.scroll = old.scroll;
-                        p.hscroll = old.hscroll;
-                    }
+                    && old.target == p.target
+                {
+                    p.cursor = old.cursor;
+                    p.scroll = old.scroll;
+                    p.hscroll = old.hscroll;
+                }
             }
             None => self.select_current_file(),
         }
@@ -243,7 +275,10 @@ impl App {
     /// The document shown in the right pane (built on demand, cached).
     pub fn doc(&mut self) -> Option<Rc<Doc>> {
         let target = self.pane.as_ref()?.target.clone();
-        let key = target.key();
+        let mut key = target.key();
+        if self.split && matches!(target, Target::Diff(_)) {
+            key.push_str(":split");
+        }
         if let Some(d) = self.cache.get(&key) {
             return Some(d.clone());
         }
@@ -269,29 +304,35 @@ impl App {
         let first = f.lines.iter().find(|l| l.kind != LineKind::Hunk).map(|l| l.text.as_str()).unwrap_or("");
         let mut old = self.hl.stream(&f.old_path, first);
         let mut new = self.hl.stream(&f.new_path, first);
-        for l in &f.lines {
-            let hl = match l.kind {
-                LineKind::Add => Some((1, new.push(l.text.clone()))),
-                LineKind::Del => Some((0, old.push(l.text.clone()))),
-                LineKind::Context => {
-                    old.push(l.text.clone());
-                    Some((1, new.push(l.text.clone())))
-                }
-                _ => None,
-            };
-            rows.push(Row {
-                kind: l.kind,
-                old_no: l.old_no,
-                new_no: l.new_no,
-                text: l.text.clone(),
-                hl,
-                removed_above: false,
-            });
+        if self.split {
+            split_rows(f, &mut old, &mut new, &mut rows);
+        } else {
+            for l in &f.lines {
+                let hl = match l.kind {
+                    LineKind::Add => Some((1, new.push(l.text.clone()))),
+                    LineKind::Del => Some((0, old.push(l.text.clone()))),
+                    LineKind::Context => {
+                        old.push(l.text.clone());
+                        Some((1, new.push(l.text.clone())))
+                    }
+                    _ => None,
+                };
+                rows.push(Row {
+                    kind: l.kind,
+                    old_no: l.old_no,
+                    new_no: l.new_no,
+                    text: l.text.clone(),
+                    hl,
+                    removed_above: false,
+                    split: None,
+                });
+            }
         }
         Doc {
             rows,
             streams: vec![RefCell::new(old), RefCell::new(new)],
             is_file: false,
+            split: self.split,
             path: f.path().to_string(),
             lang: self.hl.syntax_name(f.path(), first),
         }
@@ -303,6 +344,7 @@ impl App {
                 rows: vec![Row::meta("Cannot display: file is missing, binary or too large")],
                 streams: Vec::new(),
                 is_file: true,
+                split: false,
                 path: path.into(),
                 lang: self.hl.syntax_name(path, ""),
             };
@@ -312,24 +354,24 @@ impl App {
         let mut removed_above = HashSet::new();
         if *side == self.source.new
             && let Some(f) = self.files.iter().find(|f| f.new_path == path && f.status != crate::diff::Status::Deleted)
-            {
-                let mut pending_del = false;
-                for l in &f.lines {
-                    match l.kind {
-                        LineKind::Add | LineKind::Context => {
-                            if l.kind == LineKind::Add {
-                                added.insert(l.new_no.unwrap_or(0));
-                            }
-                            if pending_del {
-                                removed_above.insert(l.new_no.unwrap_or(0));
-                            }
-                            pending_del = false;
+        {
+            let mut pending_del = false;
+            for l in &f.lines {
+                match l.kind {
+                    LineKind::Add | LineKind::Context => {
+                        if l.kind == LineKind::Add {
+                            added.insert(l.new_no.unwrap_or(0));
                         }
-                        LineKind::Del => pending_del = true,
-                        _ => {}
+                        if pending_del {
+                            removed_above.insert(l.new_no.unwrap_or(0));
+                        }
+                        pending_del = false;
                     }
+                    LineKind::Del => pending_del = true,
+                    _ => {}
                 }
             }
+        }
         let mut stream = self.hl.stream(path, first);
         let rows = content
             .lines()
@@ -345,6 +387,7 @@ impl App {
                     text,
                     hl: Some((0, idx)),
                     removed_above: removed_above.contains(&n),
+                    split: None,
                 }
             })
             .collect::<Vec<_>>();
@@ -353,6 +396,7 @@ impl App {
             rows,
             streams: vec![RefCell::new(stream)],
             is_file: true,
+            split: false,
             path: path.into(),
             lang: self.hl.syntax_name(path, first),
         }
@@ -506,9 +550,10 @@ impl App {
                         self.set_cursor(len.saturating_sub(1));
                     } else if self.file_sel != before
                         && let Some(doc) = self.doc()
-                            && let Some(i) = doc.rows.iter().position(|r| r.is_change()) {
-                                self.set_cursor(i);
-                            }
+                        && let Some(i) = doc.rows.iter().position(|r| r.is_change())
+                    {
+                        self.set_cursor(i);
+                    }
                 }
             }
         }
@@ -645,9 +690,10 @@ impl App {
         match self.back.pop() {
             Some(p) => {
                 if let Target::Diff(i) = p.target
-                    && let Some(pos) = self.visible.iter().position(|&v| v == i) {
-                        self.file_sel = pos;
-                    }
+                    && let Some(pos) = self.visible.iter().position(|&v| v == i)
+                {
+                    self.file_sel = pos;
+                }
                 self.pane = Some(p);
                 self.clamp_cursor();
             }
@@ -699,6 +745,36 @@ impl App {
                 self.set_cursor_keep_offset(row, screen_off);
             }
         }
+    }
+
+    /// Switch between unified and side-by-side diffs, keeping the cursor on the same line.
+    fn toggle_split(&mut self) {
+        let cur = match (self.doc(), self.pane.clone()) {
+            (Some(d), Some(p)) if matches!(p.target, Target::Diff(_)) => d.rows.get(p.cursor).map(|r| {
+                let hunk_ord = d.rows[..=p.cursor].iter().filter(|r| r.kind == LineKind::Hunk).count();
+                (r.old_no, r.new_no, hunk_ord, p.cursor.saturating_sub(p.scroll))
+            }),
+            _ => None,
+        };
+        self.split = !self.split;
+        self.info(if self.split { "side-by-side view" } else { "unified view" });
+        let Some((old_no, new_no, hunk_ord, off)) = cur else { return };
+        let Some(doc) = self.doc() else { return };
+        let row = new_no
+            .and_then(|n| doc.rows.iter().position(|r| r.new_no == Some(n)))
+            .or_else(|| old_no.and_then(|o| doc.rows.iter().position(|r| r.old_no == Some(o))))
+            .or_else(|| {
+                // On a hunk header (or meta row): the same hunk.
+                let mut seen = 0;
+                doc.rows.iter().position(|r| {
+                    if r.kind == LineKind::Hunk {
+                        seen += 1;
+                    }
+                    seen == hunk_ord.max(1) && r.kind == LineKind::Hunk
+                })
+            })
+            .unwrap_or(0);
+        self.set_cursor_keep_offset(row, off);
     }
 
     fn set_cursor_keep_offset(&mut self, row: usize, screen_off: usize) {
@@ -817,9 +893,10 @@ impl App {
             KeyCode::Char('c') => return self.commit_picker(),
             KeyCode::Char('x') => {
                 if let Some(now) = self.toggle_reviewed()
-                    && now {
-                        self.next_unreviewed();
-                    }
+                    && now
+                {
+                    self.next_unreviewed();
+                }
                 return;
             }
             KeyCode::Char('z') => {
@@ -841,6 +918,7 @@ impl App {
                 self.info(format!("context: {} lines", self.context));
                 return;
             }
+            KeyCode::Char('s') => return self.toggle_split(),
             KeyCode::Char('e') => return self.open_editor(),
             KeyCode::Char('y') => return self.copy_location(),
             KeyCode::Char('o') if ctrl => return self.go_back(),
@@ -942,10 +1020,9 @@ impl App {
                 KeyCode::Char('v') | KeyCode::Enter => self.toggle_file_view(),
                 KeyCode::Char('d') if !ctrl => self.find_symbol(true),
                 KeyCode::Char('u') if !ctrl => self.find_symbol(false),
-                KeyCode::Esc
-                    if self.search.take().is_none() && self.show_files => {
-                        self.focus = Focus::Files;
-                    }
+                KeyCode::Esc if self.search.take().is_none() && self.show_files => {
+                    self.focus = Focus::Files;
+                }
                 _ => {}
             },
         }
@@ -1075,6 +1152,97 @@ impl App {
     }
 }
 
+/// Lay out a file diff as side-by-side rows: context on both sides, runs of
+/// deletions paired line by line with the additions that follow them.
+fn split_rows(f: &FileDiff, old: &mut Stream, new: &mut Stream, rows: &mut Vec<Row>) {
+    let lines = &f.lines;
+    let mut i = 0;
+    while i < lines.len() {
+        let l = &lines[i];
+        match l.kind {
+            LineKind::Context => {
+                let oi = old.push(l.text.clone());
+                let ni = new.push(l.text.clone());
+                rows.push(Row {
+                    kind: LineKind::Context,
+                    old_no: l.old_no,
+                    new_no: l.new_no,
+                    text: l.text.clone(),
+                    hl: Some((1, ni)),
+                    removed_above: false,
+                    split: Some(Box::new(Split {
+                        left: Some(Half {
+                            kind: LineKind::Context,
+                            no: l.old_no,
+                            text: l.text.clone(),
+                            hl: Some((0, oi)),
+                        }),
+                        right: Some(Half {
+                            kind: LineKind::Context,
+                            no: l.new_no,
+                            text: l.text.clone(),
+                            hl: Some((1, ni)),
+                        }),
+                    })),
+                });
+                i += 1;
+            }
+            LineKind::Del | LineKind::Add => {
+                let mut dels = Vec::new();
+                while i < lines.len() && lines[i].kind == LineKind::Del {
+                    dels.push(&lines[i]);
+                    i += 1;
+                }
+                let mut adds = Vec::new();
+                while i < lines.len() && lines[i].kind == LineKind::Add {
+                    adds.push(&lines[i]);
+                    i += 1;
+                }
+                for k in 0..dels.len().max(adds.len()) {
+                    let left = dels.get(k).map(|d| Half {
+                        kind: LineKind::Del,
+                        no: d.old_no,
+                        text: d.text.clone(),
+                        hl: Some((0, old.push(d.text.clone()))),
+                    });
+                    let right = adds.get(k).map(|a| Half {
+                        kind: LineKind::Add,
+                        no: a.new_no,
+                        text: a.text.clone(),
+                        hl: Some((1, new.push(a.text.clone()))),
+                    });
+                    let (kind, text, hl) = match (&right, &left) {
+                        (Some(r), _) => (LineKind::Add, r.text.clone(), r.hl),
+                        (None, Some(l)) => (LineKind::Del, l.text.clone(), l.hl),
+                        _ => unreachable!(),
+                    };
+                    rows.push(Row {
+                        kind,
+                        old_no: left.as_ref().and_then(|h| h.no),
+                        new_no: right.as_ref().and_then(|h| h.no),
+                        text,
+                        hl,
+                        removed_above: false,
+                        split: Some(Box::new(Split { left, right })),
+                    });
+                }
+            }
+            _ => {
+                rows.push(Row {
+                    kind: l.kind,
+                    old_no: None,
+                    new_no: None,
+                    text: l.text.clone(),
+                    hl: None,
+                    removed_above: false,
+                    split: None,
+                });
+                i += 1;
+            }
+        }
+    }
+}
+
 /// Case-insensitive (smart-case) substring search; returns byte ranges.
 pub fn find_ci(hay: &str, needle: &str) -> Option<(usize, usize)> {
     find_all_ci(hay, needle).into_iter().next()
@@ -1092,4 +1260,39 @@ pub fn find_all_ci(hay: &str, needle: &str) -> Vec<(usize, usize)> {
     let h = hay.to_ascii_lowercase();
     let n = needle.to_ascii_lowercase();
     h.match_indices(&n).map(|(i, m)| (i, i + m.len())).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_pairs_runs() {
+        let diff =
+            "diff --git a/f.rs b/f.rs\n--- a/f.rs\n+++ b/f.rs\n@@ -1,5 +1,5 @@\n a\n-b\n-c\n+B\n d\n-e\n+E\n+F\n";
+        let files = crate::diff::parse(diff.as_bytes());
+        let hl = Highlighter::new(crate::highlight::DEFAULT_THEME, false).unwrap();
+        let (mut old, mut new) = (hl.stream("f.rs", ""), hl.stream("f.rs", ""));
+        let mut rows = Vec::new();
+        split_rows(&files[0], &mut old, &mut new, &mut rows);
+        let shape: Vec<(Option<&str>, Option<&str>)> = rows
+            .iter()
+            .filter_map(|r| r.split.as_ref())
+            .map(|s| (s.left.as_ref().map(|h| h.text.as_str()), s.right.as_ref().map(|h| h.text.as_str())))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                (Some("a"), Some("a")),
+                (Some("b"), Some("B")),
+                (Some("c"), None),
+                (Some("d"), Some("d")),
+                (Some("e"), Some("E")),
+                (None, Some("F")),
+            ]
+        );
+        // Rows carry both line numbers so cursor sync and jumps work.
+        assert_eq!((rows[2].old_no, rows[2].new_no), (Some(2), Some(2)));
+        assert_eq!((rows[3].kind, rows[3].old_no, rows[3].new_no), (LineKind::Del, Some(3), None));
+    }
 }

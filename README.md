@@ -22,6 +22,9 @@ such as Claude Code, but works for any git change set.
 - **File list** with status (`M`, `A`, `D`, `R`, `?` for untracked), `+/-` counts and a filter.
 - **Diff view** with old/new line numbers, tinted added/removed lines and syntax highlighting
   picked from the file type (about 200 languages via syntect and bat's syntax set).
+- **Side-by-side view** (`s`, or start with `-S`): old on the left, new on the right, scrolled
+  together. Deleted and added runs are paired line by line, and hatched filler keeps both
+  sides aligned. Toggling keeps the cursor on the same line.
 - **Full-file view** (`v`): the whole file at the same line, with changed lines marked.
 - **Go to definition / find usages** (`gd` / `gr`) of the identifier under the cursor, with a
   jump list (`Ctrl-o` goes back).
@@ -56,6 +59,7 @@ rt HEAD             # the last commit
 rt abc123           # a specific commit
 rt main..feature    # a range;  main...feature = changes on feature since the merge base
 rt -w               # auto-refresh while files change (every 2 s; --watch=0.5 for faster)
+rt -S               # start in side-by-side view
 rt -U 10            # 10 lines of context
 rt --theme Nord     # see --list-themes
 ```
@@ -86,6 +90,7 @@ Press `?` inside the app for the full list.
 |              | `gg` / `G`                    | top / bottom                                        |
 |              | `}` / `{` (or `]` / `[`)      | next / previous change, continuing into the next file |
 |              | `v` / `Enter`                 | toggle diff ↔ full file at the same line            |
+|              | `s`                           | toggle side-by-side ↔ unified diff                  |
 |              | `w` / `b`                     | select next / previous identifier on the line       |
 |              | `gd` (or `d`)                 | go to definition                                    |
 |              | `gr` (or `u`)                 | find usages                                         |
@@ -116,7 +121,6 @@ one definition is found, `rt` jumps straight to it. Otherwise it shows a list.
 
 ## Ideas for later
 
-- Side-by-side diff layout
 - Intra-line (word-level) change highlighting
 - Optional LSP or ctags back end for exact definitions
 - Staging or reverting hunks from the UI
