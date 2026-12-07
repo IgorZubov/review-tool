@@ -153,6 +153,62 @@ impl Repo {
         Ok(Source { old: Side::Rev(base.into()), new: Side::WorkTree, label: format!("{base} → working tree") })
     }
 
+    /// Local branches (most recently committed first), then remote ones; the
+    /// number of local ones; and the current branch if HEAD is on one.
+    pub fn branches(&self) -> Result<(Vec<String>, usize, Option<String>)> {
+        let out =
+            self.run(&["for-each-ref", "--sort=-committerdate", "--format=%(refname)", "refs/heads", "refs/remotes"])?;
+        let text = String::from_utf8_lossy(&out);
+        let mut local = Vec::new();
+        let mut remote = Vec::new();
+        for r in text.lines() {
+            if let Some(b) = r.strip_prefix("refs/heads/") {
+                local.push(b.to_string());
+            } else if let Some(b) = r.strip_prefix("refs/remotes/")
+                && !b.ends_with("/HEAD")
+            {
+                remote.push(b.to_string());
+            }
+        }
+        let n_local = local.len();
+        local.extend(remote);
+        let current = self
+            .run(&["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o).trim().to_string())
+            .filter(|s| !s.is_empty());
+        Ok((local, n_local, current))
+    }
+
+    /// Compare `base` with branch `target` (or the working tree when None).
+    /// `three_dot`: only what changed on the target since it forked from base,
+    /// like a pull request; otherwise a direct comparison of the two.
+    pub fn branch_source(&self, base: &str, target: Option<&str>, three_dot: bool) -> Result<Source> {
+        match target {
+            Some(t) => {
+                let mut src = self.source_from_spec(&format!("{base}{}{t}", if three_dot { "..." } else { ".." }))?;
+                src.label = if three_dot {
+                    format!("{base}...{t} (changes on {t} since it forked)")
+                } else {
+                    format!("{base}..{t} (direct)")
+                };
+                Ok(src)
+            }
+            None if three_dot => {
+                if !self.rev_exists(base) {
+                    bail!("unknown revision: {base}");
+                }
+                let mb = String::from_utf8_lossy(&self.run(&["merge-base", base, "HEAD"])?).trim().to_string();
+                Ok(Source {
+                    old: Side::Rev(mb),
+                    new: Side::WorkTree,
+                    label: format!("{base}...working tree (since fork, incl. uncommitted)"),
+                })
+            }
+            None => self.base_source(base),
+        }
+    }
+
     pub fn load_changes(&self, src: &Source, context: u32) -> Result<Vec<FileDiff>> {
         let ctx = format!("-U{context}");
         let mut args: Vec<String> =

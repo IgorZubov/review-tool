@@ -7,7 +7,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
-use crate::app::{App, Doc, Focus, Half, Input, PickItem, Popup, Split, find_all_ci};
+use crate::app::{App, BranchPick, Doc, Entry, Focus, Half, Input, PickItem, Popup, Split, WORKTREE, find_all_ci};
 use crate::diff::{LineKind, Status};
 use crate::highlight::Highlighter;
 
@@ -109,65 +109,111 @@ fn draw_files(f: &mut Frame, app: &App, area: Rect, scroll: &mut usize) {
         f.render_widget(Paragraph::new(msg).style(Style::default().fg(DIM)), inner);
         return;
     }
+    let n = app.entries.len();
     if app.file_sel < *scroll {
         *scroll = app.file_sel;
     } else if app.file_sel >= *scroll + h {
         *scroll = app.file_sel + 1 - h;
     }
-    *scroll = (*scroll).min(app.visible.len().saturating_sub(h));
+    *scroll = (*scroll).min(n.saturating_sub(h));
 
     let buf = f.buffer_mut();
     let width = inner.width as usize;
-    for (row, pos) in (*scroll..app.visible.len().min(*scroll + h)).enumerate() {
-        let file = &app.files[app.visible[pos]];
+    for (row, pos) in (*scroll..n.min(*scroll + h)).enumerate() {
         let y = inner.y + row as u16;
         let selected = pos == app.file_sel;
-        let reviewed = app.is_reviewed(file);
         let bg = if selected { if focused { CUR_BG } else { CUR_BG_DIM } } else { Color::Reset };
-        let rect = Rect { x: inner.x, y, width: inner.width, height: 1 };
-        buf.set_style(rect, Style::default().bg(bg));
-
-        let stats = if file.binary { "bin".to_string() } else { format!("+{} -{}", file.added, file.removed) };
-        let path = file.path();
-        let (dir, name) = match path.rfind('/') {
-            Some(i) => (&path[..=i], &path[i + 1..]),
-            None => ("", path),
+        buf.set_style(Rect { x: inner.x, y, width: inner.width, height: 1 }, Style::default().bg(bg));
+        let line = match &app.entries[pos] {
+            Entry::File { idx, depth, dir } => file_line(app, &app.files[*idx], *depth, dir, width),
+            Entry::Dir { name, depth, files, collapsed, .. } => dir_line(app, name, *depth, files, *collapsed, width),
         };
-        let fixed = 4 + stats.chars().count() + 1;
-        let avail = width.saturating_sub(fixed);
-        let name_len = name.chars().count();
-        // Truncate the directory from the left so the file name stays visible.
-        let dir_shown: String = if name_len + dir.chars().count() <= avail {
-            dir.to_string()
-        } else if avail > name_len + 1 {
-            let keep = avail - name_len - 1;
-            let chars: Vec<char> = dir.chars().collect();
-            format!("…{}", chars[chars.len().saturating_sub(keep)..].iter().collect::<String>())
-        } else {
-            String::new()
-        };
-        let name_style =
-            if reviewed { Style::default().fg(DIM) } else { Style::default().fg(TEXT).add_modifier(Modifier::BOLD) };
-        let mut spans = vec![
-            Span::styled(if reviewed { "✓ " } else { "  " }, Style::default().fg(GREEN)),
-            Span::styled(
-                format!("{} ", file.status.letter()),
-                Style::default().fg(status_color(file.status)).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(dir_shown.clone(), Style::default().fg(DIM)),
-            Span::styled(name.to_string(), name_style),
-        ];
-        let used = 4 + dir_shown.chars().count() + name_len;
-        let pad = width.saturating_sub(used + stats.chars().count());
-        spans.push(Span::raw(" ".repeat(pad)));
-        if file.binary {
-            spans.push(Span::styled(stats, Style::default().fg(DIM)));
-        } else {
-            spans.push(Span::styled(format!("+{}", file.added), Style::default().fg(GREEN)));
-            spans.push(Span::styled(format!(" -{}", file.removed), Style::default().fg(RED)));
-        }
-        buf.set_line(inner.x, y, &Line::from(spans), inner.width);
+        buf.set_line(inner.x, y, &line, inner.width);
     }
+}
+
+/// Cut `s` to `max` chars, marking the cut with "…" on the given side.
+fn ellipsize(s: &str, max: usize, keep_end: bool) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_string();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    if keep_end {
+        format!("…{}", chars[n - (max - 1)..].iter().collect::<String>())
+    } else {
+        format!("{}…", chars[..max - 1].iter().collect::<String>())
+    }
+}
+
+fn stats_spans(added: usize, removed: usize, binary: bool) -> (Vec<Span<'static>>, usize) {
+    if binary {
+        return (vec![Span::styled("bin", Style::default().fg(DIM))], 3);
+    }
+    let a = format!("+{added}");
+    let r = format!(" -{removed}");
+    let w = a.len() + r.len();
+    (vec![Span::styled(a, Style::default().fg(GREEN)), Span::styled(r, Style::default().fg(RED))], w)
+}
+
+fn file_line(app: &App, file: &crate::diff::FileDiff, depth: usize, folded: &str, width: usize) -> Line<'static> {
+    let reviewed = app.is_reviewed(file);
+    let (stats, stats_w) = stats_spans(file.added, file.removed, file.binary);
+    let path = file.path();
+    let (dir, name) = match path.rfind('/') {
+        Some(i) if !app.tree => (&path[..=i], &path[i + 1..]),
+        Some(i) => (folded, &path[i + 1..]),
+        None => ("", path),
+    };
+    let indent = "  ".repeat(depth);
+    let fixed = indent.len() + 4 + stats_w + 1;
+    let avail = width.saturating_sub(fixed);
+    let name_shown = ellipsize(name, avail, false);
+    // Flat view: shorten the directory from the left so the file name stays visible.
+    let dir_shown = ellipsize(dir, avail.saturating_sub(name_shown.chars().count()), true);
+    let name_style =
+        if reviewed { Style::default().fg(DIM) } else { Style::default().fg(TEXT).add_modifier(Modifier::BOLD) };
+    let used = fixed - 1 + dir_shown.chars().count() + name_shown.chars().count() - stats_w;
+    let mut spans = vec![
+        Span::raw(indent),
+        Span::styled(if reviewed { "✓ " } else { "  " }, Style::default().fg(GREEN)),
+        Span::styled(
+            format!("{} ", file.status.letter()),
+            Style::default().fg(status_color(file.status)).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(dir_shown, Style::default().fg(DIM)),
+        Span::styled(name_shown, name_style),
+        Span::raw(" ".repeat(width.saturating_sub(used + stats_w))),
+    ];
+    spans.extend(stats);
+    Line::from(spans)
+}
+
+fn dir_line(app: &App, name: &str, depth: usize, files: &[usize], collapsed: bool, width: usize) -> Line<'static> {
+    let added: usize = files.iter().map(|&i| app.files[i].added).sum();
+    let removed: usize = files.iter().map(|&i| app.files[i].removed).sum();
+    let all_reviewed = files.iter().all(|&i| app.is_reviewed(&app.files[i]));
+    let (stats, stats_w) = stats_spans(added, removed, false);
+    let indent = "  ".repeat(depth);
+    let count = format!(" {}", files.len());
+    let fixed = indent.len() + 4 + count.len() + stats_w + 1;
+    let name_shown = ellipsize(&format!("{name}/"), width.saturating_sub(fixed), true);
+    let used = indent.len() + 4 + name_shown.chars().count() + count.len();
+    let style =
+        if all_reviewed { Style::default().fg(DIM) } else { Style::default().fg(ACCENT).add_modifier(Modifier::BOLD) };
+    let mut spans = vec![
+        Span::raw(indent),
+        Span::styled(if all_reviewed { "✓ " } else { "  " }, Style::default().fg(GREEN)),
+        Span::styled(if collapsed { "▸ " } else { "▾ " }, Style::default().fg(ACCENT)),
+        Span::styled(name_shown, style),
+        Span::styled(count, Style::default().fg(DIM)),
+        Span::raw(" ".repeat(width.saturating_sub(used + stats_w))),
+    ];
+    spans.extend(stats);
+    Line::from(spans)
 }
 
 fn digits(n: u32) -> usize {
@@ -506,7 +552,10 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("space", "reviewed"),
                 ("/", "filter"),
                 ("m", "mode"),
+                ("h/l", "fold"),
+                ("B", "branches"),
                 ("c", "commits"),
+                ("t", "tree/flat"),
                 ("z", "zoom"),
                 ("?", "help"),
                 ("q", "quit"),
@@ -550,6 +599,8 @@ const HELP: &[(&str, &str)] = &[
     ("x", "toggle file reviewed and jump to the next unreviewed one"),
     ("m", "cycle mode: all changes → staged → unstaged"),
     ("c", "pick a commit (or working tree / staged / unstaged)"),
+    ("B", "compare branches: pick a base, then a branch or the working tree"),
+    ("t", "toggle tree / flat file list"),
     ("r", "refresh"),
     ("+ / -", "more / less diff context"),
     ("z", "hide/show file list (zoom)"),
@@ -560,7 +611,9 @@ const HELP: &[(&str, &str)] = &[
     ("", "File list"),
     ("j / k, g / G", "move, top / bottom"),
     ("Enter / l", "open diff"),
-    ("Space", "toggle reviewed"),
+    ("Space", "toggle reviewed (on a folder: all its files, then collapse)"),
+    ("h / l, Enter", "collapse / expand folder (h on a file: go to its folder)"),
+    ("C / O", "collapse / expand all folders"),
     ("/", "filter files (Esc clears)"),
     ("v", "open full file"),
     ("", ""),
@@ -607,6 +660,45 @@ fn draw_popup(f: &mut Frame, app: &mut App, area: Rect) {
             let block = pane_block(Line::from(title), true);
             f.render_widget(Paragraph::new(lines).block(block).scroll((scroll as u16, 0)), rect);
         }
+        Popup::Branches(bp) => {
+            let items = bp.items();
+            let current = bp.current.clone();
+            let rows: Vec<Line> = items
+                .iter()
+                .map(|b| {
+                    if *b == WORKTREE {
+                        Line::from(vec![
+                            Span::styled("  ⌂ ", Style::default().fg(YELLOW)),
+                            Span::styled("working tree", Style::default().fg(TEXT).add_modifier(Modifier::BOLD)),
+                            Span::styled("  (current HEAD + uncommitted changes)", Style::default().fg(DIM)),
+                        ])
+                    } else {
+                        let is_cur = current.as_deref() == Some(*b);
+                        let remote = bp.branches.iter().position(|x| x == b).is_some_and(|i| i >= bp.n_local);
+                        Line::from(vec![
+                            Span::styled(if is_cur { "  ● " } else { "    " }, Style::default().fg(GREEN)),
+                            Span::styled(
+                                b.to_string(),
+                                Style::default().fg(if remote { DIM } else { TEXT }).add_modifier(if is_cur {
+                                    Modifier::BOLD
+                                } else {
+                                    Modifier::empty()
+                                }),
+                            ),
+                            Span::styled(if is_cur { "  (current)" } else { "" }, Style::default().fg(DIM)),
+                        ])
+                    }
+                })
+                .collect();
+            let title = branch_title(bp);
+            let sel = bp.sel.min(rows.len().saturating_sub(1));
+            let rows = if rows.is_empty() {
+                vec![Line::styled("    no matching branch", Style::default().fg(DIM))]
+            } else {
+                rows
+            };
+            list_popup(f, area, &title, rows, sel);
+        }
         Popup::Commits { items, sel } => {
             let rows: Vec<Line> = items
                 .iter()
@@ -641,6 +733,15 @@ fn draw_popup(f: &mut Frame, app: &mut App, area: Rect) {
             list_popup(f, area, &format!(" {title} "), rows, *sel);
         }
     }
+}
+
+fn branch_title(bp: &BranchPick) -> String {
+    let mode = if bp.three_dot { "since fork (A...B)" } else { "direct (A..B)" };
+    let step = match &bp.base {
+        None => "1/2 base branch".to_string(),
+        Some(b) => format!("2/2 compare {b} with"),
+    };
+    format!(" {step}  ›{}█   Tab: {mode}  ·  type to filter  ·  Esc back ", bp.query)
 }
 
 fn list_popup(f: &mut Frame, area: Rect, title: &str, rows: Vec<Line<'static>>, sel: usize) {

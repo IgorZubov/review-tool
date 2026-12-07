@@ -117,8 +117,68 @@ pub enum PickItem {
     Commit(Commit),
 }
 
+/// A row of the file list: a (possibly collapsed) folder or a file.
+#[derive(Clone, Debug)]
+pub enum Entry {
+    Dir {
+        path: String,
+        name: String,
+        depth: usize,
+        files: Vec<usize>,
+        collapsed: bool,
+    },
+    /// `dir`: folder prefix shown before the name when a folder holding only
+    /// this file is folded into the file's row ("values-de/strings.xml").
+    File {
+        idx: usize,
+        depth: usize,
+        dir: String,
+    },
+}
+
+/// Marker for "the working tree" in the branch picker's second step.
+pub const WORKTREE: &str = "\u{0}worktree";
+
+/// Two-step branch picker: choose a base, then what to compare it with.
+pub struct BranchPick {
+    pub base: Option<String>,
+    pub branches: Vec<String>,
+    /// Branches at or after this index are remote-tracking ones.
+    pub n_local: usize,
+    pub current: Option<String>,
+    pub query: String,
+    pub sel: usize,
+    /// PR-style comparison from the merge base (A...B) instead of a direct one (A..B).
+    pub three_dot: bool,
+}
+
+impl BranchPick {
+    pub fn items(&self) -> Vec<&str> {
+        let q = self.query.to_lowercase();
+        let mut v: Vec<&str> = Vec::new();
+        if self.base.is_some() && (q.is_empty() || "working tree".contains(&q)) {
+            v.push(WORKTREE);
+        }
+        // In the second step, offer the current branch first.
+        let mut list: Vec<&str> = self.branches.iter().map(String::as_str).collect();
+        if let (Some(_), Some(cur)) = (&self.base, &self.current)
+            && let Some(i) = list.iter().position(|b| b == cur)
+        {
+            let c = list.remove(i);
+            list.insert(0, c);
+        }
+        v.extend(
+            list.into_iter()
+                .filter(|b| Some(*b) != self.base.as_deref())
+                .filter(|b| q.is_empty() || b.to_lowercase().contains(&q)),
+        );
+        v
+    }
+}
+
 pub enum Popup {
     Help { scroll: usize },
+    Branches(BranchPick),
     Commits { items: Vec<PickItem>, sel: usize },
     Hits { title: String, word: String, hits: Vec<(GrepHit, bool)>, sel: usize },
 }
@@ -134,9 +194,14 @@ pub struct App {
     pub source: Source,
     pub context: u32,
     pub files: Vec<FileDiff>,
+    /// Files that pass the filter, in display order.
     pub visible: Vec<usize>,
     pub filter: String,
+    /// Rows of the file list (folders and files) and the selected row.
+    pub entries: Vec<Entry>,
     pub file_sel: usize,
+    pub tree: bool,
+    collapsed: HashSet<String>,
     pub focus: Focus,
     pub pane: Option<Pane>,
     pub back: Vec<Pane>,
@@ -178,7 +243,10 @@ impl App {
             files: Vec::new(),
             visible: Vec::new(),
             filter: String::new(),
+            entries: Vec::new(),
             file_sel: 0,
+            tree: true,
+            collapsed: HashSet::new(),
             focus: Focus::Files,
             pane: None,
             back: Vec::new(),
@@ -212,18 +280,12 @@ impl App {
             return Ok(false);
         }
         self.last_fingerprint = fp;
-        let sel_path = self.selected_file().map(|f| f.path().to_string());
+        let key = self.sel_key();
         let old_pane = self.pane.clone();
         self.files = files;
         self.cache.clear();
         self.back.clear();
-        self.apply_filter();
-        if let Some(p) = sel_path
-            && let Some(pos) = self.visible.iter().position(|&i| self.files[i].path() == p)
-        {
-            self.file_sel = pos;
-        }
-        self.file_sel = self.file_sel.min(self.visible.len().saturating_sub(1));
+        self.apply_filter_keeping(key);
         match old_pane {
             Some(Pane { target: Target::File { path, side }, cursor, scroll, .. }) => {
                 let mut p = Pane::new(Target::File { path, side });
@@ -249,6 +311,7 @@ impl App {
 
     fn set_source(&mut self, source: Source) {
         self.source = source;
+        self.entries.clear();
         self.file_sel = 0;
         self.pane = None;
         match self.reload(true) {
@@ -258,18 +321,106 @@ impl App {
     }
 
     fn apply_filter(&mut self) {
+        let key = self.sel_key();
+        self.apply_filter_keeping(key);
+    }
+
+    fn apply_filter_keeping(&mut self, key: Option<(bool, String)>) {
         let f = self.filter.to_lowercase();
         self.visible = (0..self.files.len())
             .filter(|&i| f.is_empty() || self.files[i].path().to_lowercase().contains(&f))
             .collect();
+        self.build_entries();
+        self.restore_sel(key);
     }
 
-    pub fn selected_file(&self) -> Option<&FileDiff> {
-        self.visible.get(self.file_sel).map(|&i| &self.files[i])
+    /// Rebuild the file list rows (tree or flat), keeping the selection.
+    fn rebuild_entries(&mut self) {
+        let key = self.sel_key();
+        self.build_entries();
+        self.restore_sel(key);
     }
 
+    fn build_entries(&mut self) {
+        if self.tree {
+            // While filtering, show every match even inside collapsed folders.
+            let none = HashSet::new();
+            let collapsed = if self.filter.is_empty() { &self.collapsed } else { &none };
+            let (entries, order) = self.tree_entries(collapsed);
+            self.entries = entries;
+            self.visible = order;
+        } else {
+            self.entries = self.visible.iter().map(|&idx| Entry::File { idx, depth: 0, dir: String::new() }).collect();
+        }
+    }
+
+    /// Folder tree of the visible files: folders first, single-child folder
+    /// chains merged ("src/main/res"). Returns the rows and the file order.
+    fn tree_entries(&self, collapsed: &HashSet<String>) -> (Vec<Entry>, Vec<usize>) {
+        let paths: Vec<(usize, &str)> = self.visible.iter().map(|&i| (i, self.files[i].path())).collect();
+        build_tree(&paths, collapsed)
+    }
+
+    /// What is selected, as (is_folder, path), to restore it after a rebuild.
+    fn sel_key(&self) -> Option<(bool, String)> {
+        match self.entries.get(self.file_sel)? {
+            Entry::Dir { path, .. } => Some((true, path.clone())),
+            Entry::File { idx, .. } => Some((false, self.files.get(*idx)?.path().to_string())),
+        }
+    }
+
+    fn restore_sel(&mut self, key: Option<(bool, String)>) {
+        let had_key = key.is_some();
+        let pos = match key {
+            Some((true, p)) => self.entries.iter().position(|e| matches!(e, Entry::Dir { path, .. } if *path == p)),
+            Some((false, p)) => {
+                let idx = self.visible.iter().copied().find(|&i| self.files[i].path() == p);
+                idx.and_then(|i| self.reveal(i))
+            }
+            None => None,
+        };
+        self.file_sel = match (pos, had_key) {
+            (Some(p), _) => p,
+            // Nothing selected before (fresh load): start on the first file, not a folder row.
+            (None, false) => self.first_file_entry(),
+            (None, true) => self.file_sel.min(self.entries.len().saturating_sub(1)),
+        };
+    }
+
+    fn first_file_entry(&self) -> usize {
+        self.entries.iter().position(|e| matches!(e, Entry::File { .. })).unwrap_or(0)
+    }
+
+    /// Expand the folders containing file `idx`; returns its row.
+    fn reveal(&mut self, idx: usize) -> Option<usize> {
+        let find =
+            |entries: &[Entry]| entries.iter().position(|e| matches!(e, Entry::File { idx: i, .. } if *i == idx));
+        if let Some(p) = find(&self.entries) {
+            return Some(p);
+        }
+        let path = self.files.get(idx)?.path().to_string();
+        let before = self.collapsed.len();
+        self.collapsed.retain(|d| !path.starts_with(&format!("{d}/")));
+        if self.collapsed.len() != before {
+            self.build_entries();
+        }
+        find(&self.entries)
+    }
+
+    fn selected_file_idx(&self) -> Option<usize> {
+        match self.entries.get(self.file_sel)? {
+            Entry::File { idx, .. } => Some(*idx),
+            Entry::Dir { .. } => None,
+        }
+    }
+
+    /// Show the selected file's diff. On a folder row the pane is left as it is.
     fn select_current_file(&mut self) {
-        self.pane = self.visible.get(self.file_sel).map(|&i| Pane::new(Target::Diff(i)));
+        match self.entries.get(self.file_sel) {
+            Some(Entry::File { idx, .. }) => self.pane = Some(Pane::new(Target::Diff(*idx))),
+            Some(Entry::Dir { .. }) => {}
+            None => self.pane = None,
+        }
     }
 
     /// The document shown in the right pane (built on demand, cached).
@@ -425,56 +576,260 @@ impl App {
         self.files.iter().filter(|f| self.is_reviewed(f)).count()
     }
 
+    /// Toggle the reviewed mark of the selected file, or of every file in the
+    /// selected folder (a folder marked reviewed is collapsed).
     fn toggle_reviewed(&mut self) -> Option<bool> {
-        let key = Self::reviewed_key(self.selected_file()?);
-        let now = if self.reviewed.remove(&key) {
-            false
-        } else {
-            self.reviewed.insert(key);
-            true
+        let (idxs, dir) = match self.entries.get(self.file_sel)? {
+            Entry::File { idx, .. } => (vec![*idx], None),
+            Entry::Dir { files, path, .. } => (files.clone(), Some(path.clone())),
         };
+        let keys: Vec<String> = idxs.iter().map(|&i| Self::reviewed_key(&self.files[i])).collect();
+        let all = keys.iter().all(|k| self.reviewed.contains(k));
+        for k in keys {
+            if all {
+                self.reviewed.remove(&k);
+            } else {
+                self.reviewed.insert(k);
+            }
+        }
+        if let (Some(d), false) = (dir, all) {
+            self.collapsed.insert(d);
+            self.rebuild_entries();
+        }
         if let Some(p) = &self.reviewed_file {
             let mut v: Vec<&String> = self.reviewed.iter().collect();
             v.sort();
             let body: String = v.iter().map(|s| format!("{s}\n")).collect();
             let _ = std::fs::write(p, body);
         }
-        Some(now)
+        Some(!all)
     }
 
     // ------------------------------------------------------------ navigation
 
-    fn select_file(&mut self, pos: usize) {
-        if self.visible.is_empty() {
+    /// Select a row of the file list.
+    fn select_entry(&mut self, pos: usize) {
+        if self.entries.is_empty() {
             return;
         }
-        let pos = pos.min(self.visible.len() - 1);
-        let changed = pos != self.file_sel || !matches!(self.pane.as_ref().map(|p| &p.target), Some(Target::Diff(_)));
+        let pos = pos.min(self.entries.len() - 1);
         self.file_sel = pos;
-        if changed {
+        let showing = match (&self.entries[pos], self.pane.as_ref().map(|p| &p.target)) {
+            (Entry::File { idx, .. }, Some(Target::Diff(i))) => idx == i,
+            _ => false,
+        };
+        if !showing {
             self.select_current_file();
         }
     }
 
+    fn move_sel(&mut self, delta: isize) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let pos = (self.file_sel as isize + delta).clamp(0, self.entries.len() as isize - 1);
+        self.select_entry(pos as usize);
+    }
+
+    /// Select a file by index, expanding its folders.
+    fn select_file_idx(&mut self, idx: usize) {
+        if let Some(pos) = self.reveal(idx) {
+            self.select_entry(pos);
+        }
+    }
+
+    /// Position of the selection in file order; a folder sits just before its first file.
+    fn file_pos(&self, forward: bool) -> isize {
+        let pos_of = |i: usize| self.visible.iter().position(|&v| v == i).map(|p| p as isize);
+        match self.entries.get(self.file_sel) {
+            Some(Entry::File { idx, .. }) => pos_of(*idx).unwrap_or(-1),
+            Some(Entry::Dir { files, .. }) => {
+                let first = files.iter().filter_map(|&f| pos_of(f)).min().unwrap_or(0);
+                if forward { first - 1 } else { first }
+            }
+            None => -1,
+        }
+    }
+
+    /// Next / previous file, skipping folder rows and opening collapsed folders.
     fn move_file(&mut self, delta: isize) {
         if self.visible.is_empty() {
             return;
         }
         let n = self.visible.len() as isize;
-        let pos = (self.file_sel as isize + delta).clamp(0, n - 1);
-        self.select_file(pos as usize);
+        let pos = (self.file_pos(delta > 0) + delta).clamp(0, n - 1);
+        self.select_file_idx(self.visible[pos as usize]);
     }
 
     fn next_unreviewed(&mut self) {
-        let n = self.visible.len();
+        let n = self.visible.len() as isize;
+        let cur = self.file_pos(true);
         for k in 1..=n {
-            let pos = (self.file_sel + k) % n;
-            if !self.is_reviewed(&self.files[self.visible[pos]]) {
-                self.select_file(pos);
+            let pos = (cur + k).rem_euclid(n.max(1));
+            let idx = self.visible[pos as usize];
+            if !self.is_reviewed(&self.files[idx]) {
+                self.select_file_idx(idx);
                 return;
             }
         }
         self.info("all files reviewed ✓");
+    }
+
+    fn toggle_tree(&mut self) {
+        self.tree = !self.tree;
+        self.apply_filter();
+        self.info(if self.tree { "tree view" } else { "flat view" });
+    }
+
+    fn set_collapsed(&mut self, path: &str, collapse: bool) {
+        if collapse {
+            self.collapsed.insert(path.to_string());
+        } else {
+            self.collapsed.remove(path);
+        }
+        self.rebuild_entries();
+    }
+
+    fn collapse_all(&mut self, collapse: bool) {
+        if !self.tree {
+            return;
+        }
+        if collapse {
+            let (all, _) = self.tree_entries(&HashSet::new());
+            self.collapsed = all
+                .into_iter()
+                .filter_map(|e| match e {
+                    Entry::Dir { path, .. } => Some(path),
+                    _ => None,
+                })
+                .collect();
+            self.build_entries();
+            self.file_sel = 0;
+        } else {
+            self.collapsed.clear();
+            self.rebuild_entries();
+        }
+    }
+
+    /// `h` in the file list: collapse the folder, or go to the parent folder.
+    fn tree_left(&mut self) {
+        let Some(e) = self.entries.get(self.file_sel).cloned() else { return };
+        match e {
+            Entry::Dir { path, collapsed: false, .. } => self.set_collapsed(&path, true),
+            Entry::Dir { depth, .. } | Entry::File { depth, .. } => {
+                if let Some(p) = (0..self.file_sel)
+                    .rev()
+                    .find(|&i| matches!(&self.entries[i], Entry::Dir { depth: d, .. } if *d < depth))
+                {
+                    self.select_entry(p);
+                }
+            }
+        }
+    }
+
+    /// `l` / Enter in the file list. Returns true when a file was opened.
+    fn tree_right(&mut self, toggle: bool) -> bool {
+        match self.entries.get(self.file_sel).cloned() {
+            Some(Entry::Dir { path, collapsed, .. }) => {
+                if collapsed {
+                    self.set_collapsed(&path, false);
+                } else if toggle {
+                    self.set_collapsed(&path, true);
+                } else {
+                    self.move_sel(1);
+                }
+                false
+            }
+            Some(Entry::File { .. }) => {
+                self.select_entry(self.file_sel);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn open_branch_picker(&mut self) {
+        match self.repo.branches() {
+            Ok((branches, n_local, current)) => {
+                if branches.is_empty() {
+                    return self.error("no branches found");
+                }
+                let sel = ["main", "master", "develop", "origin/main", "origin/master"]
+                    .iter()
+                    .find_map(|d| branches.iter().position(|b| b == d))
+                    .unwrap_or(0);
+                self.popup = Some(Popup::Branches(BranchPick {
+                    base: None,
+                    branches,
+                    n_local,
+                    current,
+                    query: String::new(),
+                    sel,
+                    three_dot: true,
+                }));
+            }
+            Err(e) => self.error(e.to_string()),
+        }
+    }
+
+    fn on_branch_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let page = self.view_h.saturating_sub(4).max(1);
+        let Some(Popup::Branches(bp)) = self.popup.as_mut() else { return };
+        let n = bp.items().len();
+        let last = n.saturating_sub(1);
+        match k.code {
+            KeyCode::Esc => {
+                if !bp.query.is_empty() {
+                    bp.query.clear();
+                    bp.sel = 0;
+                } else if bp.base.is_some() {
+                    bp.base = None;
+                    bp.sel = 0;
+                } else {
+                    self.popup = None;
+                }
+            }
+            KeyCode::Up => bp.sel = bp.sel.saturating_sub(1),
+            KeyCode::Down => bp.sel = (bp.sel + 1).min(last),
+            KeyCode::Char('p' | 'k') if ctrl => bp.sel = bp.sel.saturating_sub(1),
+            KeyCode::Char('n' | 'j') if ctrl => bp.sel = (bp.sel + 1).min(last),
+            KeyCode::PageUp => bp.sel = bp.sel.saturating_sub(page),
+            KeyCode::PageDown => bp.sel = (bp.sel + page).min(last),
+            KeyCode::Tab | KeyCode::BackTab => bp.three_dot = !bp.three_dot,
+            KeyCode::Backspace => {
+                bp.query.pop();
+                bp.sel = 0;
+            }
+            KeyCode::Char('u') if ctrl => {
+                bp.query.clear();
+                bp.sel = 0;
+            }
+            KeyCode::Char(c) if !ctrl => {
+                bp.query.push(c);
+                bp.sel = 0;
+            }
+            KeyCode::Enter => {
+                let Some(item) = bp.items().get(bp.sel).map(|s| s.to_string()) else { return };
+                match bp.base.clone() {
+                    None => {
+                        bp.base = Some(item);
+                        bp.query.clear();
+                        bp.sel = 0;
+                    }
+                    Some(base) => {
+                        let three = bp.three_dot;
+                        self.popup = None;
+                        let target = (item != WORKTREE).then_some(item.as_str());
+                        match self.repo.branch_source(&base, target, three) {
+                            Ok(src) => self.set_source(src),
+                            Err(e) => self.error(e.to_string()),
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn doc_len(&mut self) -> usize {
@@ -690,7 +1045,7 @@ impl App {
         match self.back.pop() {
             Some(p) => {
                 if let Target::Diff(i) = p.target
-                    && let Some(pos) = self.visible.iter().position(|&v| v == i)
+                    && let Some(pos) = self.reveal(i)
                 {
                     self.file_sel = pos;
                 }
@@ -731,7 +1086,7 @@ impl App {
                 }
                 let line = doc.rows.get(p.cursor).and_then(|r| r.new_no).unwrap_or(1);
                 let screen_off = p.cursor.saturating_sub(p.scroll);
-                if let Some(pos) = self.visible.iter().position(|&v| v == idx) {
+                if let Some(pos) = self.reveal(idx) {
                     self.file_sel = pos;
                 }
                 self.pane = Some(Pane::new(Target::Diff(idx)));
@@ -891,6 +1246,8 @@ impl App {
             }
             KeyCode::Char('m') => return self.cycle_mode(),
             KeyCode::Char('c') => return self.commit_picker(),
+            KeyCode::Char('B') => return self.open_branch_picker(),
+            KeyCode::Char('t') => return self.toggle_tree(),
             KeyCode::Char('x') => {
                 if let Some(now) = self.toggle_reviewed()
                     && now
@@ -928,32 +1285,40 @@ impl App {
 
         match self.focus {
             Focus::Files => match k.code {
-                KeyCode::Char('j') | KeyCode::Down => self.move_file(1),
-                KeyCode::Char('k') | KeyCode::Up => self.move_file(-1),
-                KeyCode::Char('d') if ctrl => self.move_file(half),
-                KeyCode::Char('u') if ctrl => self.move_file(-half),
-                KeyCode::PageDown => self.move_file(page),
-                KeyCode::PageUp => self.move_file(-page),
-                KeyCode::Char('g') | KeyCode::Home => self.select_file(0),
-                KeyCode::Char('G') | KeyCode::End => self.select_file(usize::MAX),
-                KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
-                    self.select_file(self.file_sel);
-                    self.focus = Focus::Diff;
+                KeyCode::Char('j') | KeyCode::Down => self.move_sel(1),
+                KeyCode::Char('k') | KeyCode::Up => self.move_sel(-1),
+                KeyCode::Char('d') if ctrl => self.move_sel(half),
+                KeyCode::Char('u') if ctrl => self.move_sel(-half),
+                KeyCode::PageDown => self.move_sel(page),
+                KeyCode::PageUp => self.move_sel(-page),
+                KeyCode::Char('g') | KeyCode::Home => self.select_entry(0),
+                KeyCode::Char('G') | KeyCode::End => self.select_entry(usize::MAX),
+                KeyCode::Enter => {
+                    if self.tree_right(true) {
+                        self.focus = Focus::Diff;
+                    }
                 }
+                KeyCode::Char('l') | KeyCode::Right => {
+                    if self.tree_right(false) {
+                        self.focus = Focus::Diff;
+                    }
+                }
+                KeyCode::Char('h') | KeyCode::Left => self.tree_left(),
+                KeyCode::Char('C') => self.collapse_all(true),
+                KeyCode::Char('O') => self.collapse_all(false),
                 KeyCode::Char(' ') => {
                     self.toggle_reviewed();
-                    self.move_file(1);
+                    self.move_sel(1);
                 }
                 KeyCode::Char('/') => self.input = Some(Input::Filter(self.filter.clone())),
                 KeyCode::Esc => {
                     if !self.filter.is_empty() {
                         self.filter.clear();
                         self.apply_filter();
-                        self.select_file(0);
                     }
                 }
-                KeyCode::Char('v') => {
-                    self.select_file(self.file_sel);
+                KeyCode::Char('v') if self.selected_file_idx().is_some() => {
+                    self.select_entry(self.file_sel);
                     self.focus = Focus::Diff;
                     self.toggle_file_view();
                 }
@@ -1030,7 +1395,7 @@ impl App {
 
     fn go_top(&mut self) {
         match self.focus {
-            Focus::Files => self.select_file(0),
+            Focus::Files => self.select_entry(0),
             Focus::Diff => self.set_cursor(0),
         }
     }
@@ -1045,7 +1410,7 @@ impl App {
                 if matches!(input, Input::Filter(_)) {
                     self.filter.clear();
                     self.apply_filter();
-                    self.select_file(0);
+                    self.select_current_file();
                 }
                 self.input = None;
             }
@@ -1085,7 +1450,7 @@ impl App {
         if let Some(Input::Filter(s)) = &self.input {
             self.filter = s.clone();
             self.apply_filter();
-            self.file_sel = 0;
+            self.file_sel = self.first_file_entry();
             self.select_current_file();
         }
     }
@@ -1093,8 +1458,12 @@ impl App {
     fn on_popup_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let page = self.view_h.saturating_sub(4).max(1);
+        if matches!(self.popup, Some(Popup::Branches(_))) {
+            return self.on_branch_key(k);
+        }
         let Some(popup) = self.popup.as_mut() else { return };
         let (sel, len) = match popup {
+            Popup::Branches(_) => return,
             Popup::Help { scroll } => {
                 match k.code {
                     KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::Enter => self.popup = None,
@@ -1144,12 +1513,79 @@ impl App {
                             self.open_hit(&h, &word);
                         }
                     }
-                    Popup::Help { .. } => {}
+                    Popup::Help { .. } | Popup::Branches(_) => {}
                 }
             }
             _ => {}
         }
     }
+}
+
+/// See [`App::tree_entries`].
+fn build_tree(paths: &[(usize, &str)], collapsed: &HashSet<String>) -> (Vec<Entry>, Vec<usize>) {
+    #[derive(Default)]
+    struct Node {
+        dirs: std::collections::BTreeMap<String, Node>,
+        files: Vec<usize>,
+    }
+    fn all_files(n: &Node, out: &mut Vec<usize>) {
+        for c in n.dirs.values() {
+            all_files(c, out);
+        }
+        out.extend(&n.files);
+    }
+    fn walk(
+        n: &Node,
+        prefix: &str,
+        depth: usize,
+        collapsed: &HashSet<String>,
+        out: &mut Vec<Entry>,
+        order: &mut Vec<usize>,
+    ) {
+        for (name, child) in &n.dirs {
+            let mut name = name.clone();
+            let mut c = child;
+            while c.files.is_empty() && c.dirs.len() == 1 {
+                let (n2, c2) = c.dirs.iter().next().unwrap();
+                name = format!("{name}/{n2}");
+                c = c2;
+            }
+            // A folder with a single file and no subfolders: one row, not two.
+            if c.dirs.is_empty() && c.files.len() == 1 {
+                out.push(Entry::File { idx: c.files[0], depth, dir: format!("{name}/") });
+                order.push(c.files[0]);
+                continue;
+            }
+            let path = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+            let mut files = Vec::new();
+            all_files(c, &mut files);
+            let is_collapsed = collapsed.contains(&path);
+            out.push(Entry::Dir { path: path.clone(), name, depth, files: files.clone(), collapsed: is_collapsed });
+            if is_collapsed {
+                order.extend(files);
+            } else {
+                walk(c, &path, depth + 1, collapsed, out, order);
+            }
+        }
+        for &f in &n.files {
+            out.push(Entry::File { idx: f, depth, dir: String::new() });
+            order.push(f);
+        }
+    }
+    let mut root = Node::default();
+    for &(i, path) in paths {
+        let mut node = &mut root;
+        let mut parts: Vec<&str> = path.split('/').collect();
+        parts.pop();
+        for part in parts {
+            node = node.dirs.entry(part.to_string()).or_default();
+        }
+        node.files.push(i);
+    }
+    let mut out = Vec::new();
+    let mut order = Vec::new();
+    walk(&root, "", 0, collapsed, &mut out, &mut order);
+    (out, order)
 }
 
 /// Lay out a file diff as side-by-side rows: context on both sides, runs of
@@ -1265,6 +1701,41 @@ pub fn find_all_ci(hay: &str, needle: &str) -> Vec<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shape(entries: &[Entry]) -> Vec<String> {
+        entries
+            .iter()
+            .map(|e| match e {
+                Entry::Dir { name, depth, files, collapsed, .. } => {
+                    format!("{}{}{name}/ ({})", "  ".repeat(*depth), if *collapsed { "+" } else { "-" }, files.len())
+                }
+                Entry::File { idx, depth, dir } => format!("{}{dir}#{idx}", "  ".repeat(*depth)),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tree_groups_and_merges_folders() {
+        let paths = [
+            (0, "README.md"),
+            (1, "app/src/main/res/values-de/strings.xml"),
+            (2, "app/src/main/res/values-fr/strings.xml"),
+            (3, "app/src/main/Main.kt"),
+            (4, "build.gradle"),
+        ];
+        let (entries, order) = build_tree(&paths, &HashSet::new());
+        assert_eq!(
+            shape(&entries),
+            vec!["-app/src/main/ (3)", "  -res/ (2)", "    values-de/#1", "    values-fr/#2", "  #3", "#0", "#4",]
+        );
+        assert_eq!(order, vec![1, 2, 3, 0, 4]);
+
+        let collapsed: HashSet<String> = ["app/src/main/res".to_string()].into();
+        let (entries, order) = build_tree(&paths, &collapsed);
+        assert_eq!(shape(&entries), vec!["-app/src/main/ (3)", "  +res/ (2)", "  #3", "#0", "#4"]);
+        // Collapsed files keep their place in file order (for J/K).
+        assert_eq!(order, vec![1, 2, 3, 0, 4]);
+    }
 
     #[test]
     fn split_pairs_runs() {

@@ -19,7 +19,11 @@ such as Claude Code, but works for any git change set.
 
 ## Features
 
-- **File list** with status (`M`, `A`, `D`, `R`, `?` for untracked), `+/-` counts and a filter.
+- **File tree** with collapsible folders, status (`M`, `A`, `D`, `R`, `?` for untracked), `+/-`
+  counts per file and per folder, and a filter. Single-child folder chains are merged
+  (`app/src/main/`) and a folder holding one file shares its row (`values-de/strings.xml`), so
+  changes spread over dozens of folders (translations, generated code) stay readable. Press
+  `Space` on a folder to mark all of its files reviewed and collapse it. `t` switches to a flat list.
 - **Diff view** with old/new line numbers, tinted added/removed lines and syntax highlighting
   picked from the file type (about 200 languages via syntect and bat's syntax set).
 - **Side-by-side view** (`s`, or start with `-S`): old on the left, new on the right, scrolled
@@ -30,6 +34,10 @@ such as Claude Code, but works for any git change set.
   jump list (`Ctrl-o` goes back).
 - **Several comparisons**: all uncommitted changes, staged, unstaged, a single commit, a range,
   or "everything since branch X". A commit picker (`c`) is built in.
+- **Branch comparison** (`B`): pick a base branch, then a branch or your working tree to compare
+  with (type to filter). It compares like a pull request by default, showing only what changed on
+  the other side since it forked from the base. `Tab` in the picker switches to a direct
+  comparison of the two.
 - **Reviewed marks** (`x` / `Space`) are saved in `.git/rt-reviewed`. A mark is cleared
   automatically when the file's diff changes again, so new edits never slip through.
 - **Watch mode** (`--watch`): refreshes on its own while an agent is still editing.
@@ -99,7 +107,8 @@ rt -u               # unstaged only
 rt -b main          # everything since main, including uncommitted work
 rt HEAD             # the last commit
 rt abc123           # a specific commit
-rt main..feature    # a range;  main...feature = changes on feature since the merge base
+rt main...feature   # what feature changed since it forked from main (like a pull request)
+rt main..feature    # direct comparison of the two branch tips
 rt -w               # auto-refresh while files change (every 2 s; --watch=0.5 for faster)
 rt -S               # start in side-by-side view
 rt -U 10            # 10 lines of context
@@ -118,6 +127,8 @@ Press `?` inside the app for the full list.
 |              | `x`                           | mark reviewed and jump to the next unreviewed file  |
 |              | `m`                           | cycle mode: all → staged → unstaged                 |
 |              | `c`                           | pick a commit to review                             |
+|              | `B`                           | compare branches (base, then branch or working tree) |
+|              | `t`                           | tree / flat file list                               |
 |              | `r`                           | refresh                                             |
 |              | `+` / `-`                     | more / less context                                 |
 |              | `z`                           | hide the file list (zoom)                           |
@@ -125,8 +136,10 @@ Press `?` inside the app for the full list.
 |              | `y`                           | copy `path:line` (OSC 52)                           |
 |              | `Ctrl-o` / `Backspace`        | jump back                                           |
 | file list    | `j` `k` `g` `G`               | move                                                |
-|              | `Enter` / `l`                 | open the diff                                       |
-|              | `Space`                       | toggle reviewed                                     |
+|              | `Enter` / `l`                 | open the diff; on a folder: toggle / expand         |
+|              | `h`                           | collapse folder, or go to the parent folder         |
+|              | `C` / `O`                     | collapse / expand all folders                       |
+|              | `Space`                       | toggle reviewed (a whole folder on a folder row)    |
 |              | `/`                           | filter by path                                      |
 | diff / file  | `j` `k` `Ctrl-d` `Ctrl-u`     | move                                                |
 |              | `gg` / `G`                    | top / bottom                                        |
