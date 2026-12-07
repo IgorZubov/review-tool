@@ -597,7 +597,7 @@ const HELP: &[(&str, &str)] = &[
     ("Tab", "switch focus between file list and diff"),
     ("J / K", "next / previous file"),
     ("x", "toggle file reviewed and jump to the next unreviewed one"),
-    ("m", "cycle mode: all changes → staged → unstaged"),
+    ("m", "mode: all → staged → unstaged; in a branch view: since fork ↔ direct"),
     ("c", "pick a commit (or working tree / staged / unstaged)"),
     ("B", "compare branches: pick a base, then a branch or the working tree"),
     ("t", "toggle tree / flat file list"),

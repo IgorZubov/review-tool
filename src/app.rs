@@ -1178,13 +1178,25 @@ impl App {
         self.popup = Some(Popup::Commits { items, sel });
     }
 
+    /// `m`: working tree → staged → unstaged. In a branch comparison it switches
+    /// between "since fork" (A...B) and "direct" (A..B) for the same branches.
     fn cycle_mode(&mut self) {
+        if let Some(b) = self.source.branch.clone() {
+            match self.repo.branch_source(&b.base, b.target.as_deref(), !b.three_dot) {
+                Ok(src) => self.set_source(src),
+                Err(e) => self.error(e.to_string()),
+            }
+            return;
+        }
         let next = if self.source == Source::all() {
             Source::staged()
         } else if self.source == Source::staged() {
             Source::unstaged()
-        } else {
+        } else if self.source == Source::unstaged() {
             Source::all()
+        } else {
+            // A single commit: nothing to cycle, so keep it.
+            return self.info("m: nothing to switch for a single commit (c: other commit, B: branches)");
         };
         self.set_source(next);
     }

@@ -125,7 +125,7 @@ Press `?` inside the app for the full list.
 |              | `Tab`                         | switch focus between file list and diff             |
 |              | `J` / `K`                     | next / previous file                                |
 |              | `x`                           | mark reviewed and jump to the next unreviewed file  |
-|              | `m`                           | cycle mode: all → staged → unstaged                 |
+|              | `m`                           | mode: all → staged → unstaged; branch view: since fork ↔ direct |
 |              | `c`                           | pick a commit to review                             |
 |              | `B`                           | compare branches (base, then branch or working tree) |
 |              | `t`                           | tree / flat file list                               |

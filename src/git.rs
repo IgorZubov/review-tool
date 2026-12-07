@@ -25,19 +25,37 @@ pub struct Source {
     pub old: Side,
     pub new: Side,
     pub label: String,
+    /// Set when comparing branches, so the comparison can be switched
+    /// between "since fork" and "direct" without losing the branches.
+    pub branch: Option<BranchSpec>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchSpec {
+    pub base: String,
+    /// None: the working tree.
+    pub target: Option<String>,
+    pub three_dot: bool,
 }
 
 impl Source {
     pub fn all() -> Self {
         Source {
-            old: Side::Rev("HEAD".into()), new: Side::WorkTree, label: "all changes (HEAD → working tree)".into()
+            old: Side::Rev("HEAD".into()),
+            new: Side::WorkTree,
+            label: "all changes (HEAD → working tree)".into(),
+            branch: None,
         }
     }
     pub fn staged() -> Self {
-        Source { old: Side::Rev("HEAD".into()), new: Side::Index, label: "staged (HEAD → index)".into() }
+        Source {
+            old: Side::Rev("HEAD".into()), new: Side::Index, label: "staged (HEAD → index)".into(), branch: None
+        }
     }
     pub fn unstaged() -> Self {
-        Source { old: Side::Index, new: Side::WorkTree, label: "unstaged (index → working tree)".into() }
+        Source {
+            old: Side::Index, new: Side::WorkTree, label: "unstaged (index → working tree)".into(), branch: None
+        }
     }
     pub fn includes_untracked(&self) -> bool {
         self.new == Side::WorkTree
@@ -116,7 +134,8 @@ impl Repo {
             let a = if a.is_empty() { "HEAD" } else { a };
             let b = if b.is_empty() { "HEAD" } else { b };
             let base = String::from_utf8_lossy(&self.run(&["merge-base", a, b])?).trim().to_string();
-            return Ok(Source { old: Side::Rev(base), new: Side::Rev(b.into()), label: spec.into() });
+            let branch = Some(BranchSpec { base: a.into(), target: Some(b.into()), three_dot: true });
+            return Ok(Source { old: Side::Rev(base), new: Side::Rev(b.into()), label: spec.into(), branch });
         }
         if let Some((a, b)) = spec.split_once("..") {
             let a = if a.is_empty() { "HEAD" } else { a };
@@ -126,7 +145,8 @@ impl Repo {
                     bail!("unknown revision: {r}");
                 }
             }
-            return Ok(Source { old: Side::Rev(a.into()), new: Side::Rev(b.into()), label: spec.into() });
+            let branch = Some(BranchSpec { base: a.into(), target: Some(b.into()), three_dot: false });
+            return Ok(Source { old: Side::Rev(a.into()), new: Side::Rev(b.into()), label: spec.into(), branch });
         }
         if !self.rev_exists(spec) {
             bail!("unknown revision: {spec}");
@@ -142,7 +162,7 @@ impl Repo {
             .run(&["log", "-1", "--format=%h %s", rev])
             .map(|o| String::from_utf8_lossy(&o).trim().to_string())
             .unwrap_or_else(|_| rev.to_string());
-        Source { old: Side::Rev(old), new: Side::Rev(rev.into()), label: format!("commit {subject}") }
+        Source { old: Side::Rev(old), new: Side::Rev(rev.into()), label: format!("commit {subject}"), branch: None }
     }
 
     /// Working tree (with uncommitted changes) compared to a base revision.
@@ -150,7 +170,10 @@ impl Repo {
         if !self.rev_exists(base) {
             bail!("unknown revision: {base}");
         }
-        Ok(Source { old: Side::Rev(base.into()), new: Side::WorkTree, label: format!("{base} → working tree") })
+        let branch = Some(BranchSpec { base: base.into(), target: None, three_dot: false });
+        Ok(Source {
+            old: Side::Rev(base.into()), new: Side::WorkTree, label: format!("{base} → working tree"), branch
+        })
     }
 
     /// Local branches (most recently committed first), then remote ones; the
@@ -203,6 +226,7 @@ impl Repo {
                     old: Side::Rev(mb),
                     new: Side::WorkTree,
                     label: format!("{base}...working tree (since fork, incl. uncommitted)"),
+                    branch: Some(BranchSpec { base: base.into(), target: None, three_dot: true }),
                 })
             }
             None => self.base_source(base),
