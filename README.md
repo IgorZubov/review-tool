@@ -40,6 +40,10 @@ such as Claude Code, but works for any git change set.
   comparison of the two.
 - **Reviewed marks** (`x` / `Space`) are saved in `.git/rt-reviewed`. A mark is cleared
   automatically when the file's diff changes again, so new edits never slip through.
+- **Refresh** (`r`) re-reads the changes, and in a branch view the branches too, then says how
+  many files changed. **Fetch** (`R`) runs `git fetch` in the background, then refreshes. If a
+  local branch you are comparing is now behind its remote, it tells you, and leaves your
+  branches alone. Reviewed marks survive a refresh for files that did not change.
 - **Watch mode** (`--watch`): refreshes on its own while an agent is still editing.
 - Open the file in `$EDITOR` at the cursor line (`e`), copy `path:line` to the clipboard (`y`).
 - Fast: it uses the `git` CLI (respecting your config), and highlighting is lazy and chunked,
@@ -129,7 +133,8 @@ Press `?` inside the app for the full list.
 |              | `c`                           | pick a commit to review                             |
 |              | `B`                           | compare branches (base, then branch or working tree) |
 |              | `t`                           | tree / flat file list                               |
-|              | `r`                           | refresh                                             |
+|              | `r`                           | refresh from files (branch views re-read the branches too) |
+|              | `R`                           | `git fetch` from remotes in the background, then refresh |
 |              | `+` / `-`                     | more / less context                                 |
 |              | `z`                           | hide the file list (zoom)                           |
 |              | `e`                           | open in `$EDITOR` at the cursor line                |

@@ -70,6 +70,10 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         Span::styled(format!("-{removed} "), Style::default().fg(RED)),
         Span::styled(format!("│ reviewed {}/{} ", app.reviewed_count(), app.files.len()), Style::default().fg(DIM)),
         Span::styled(format!("│ ctx {} ", app.context), Style::default().fg(DIM)),
+        Span::styled(
+            if app.fetching.is_some() { " ⟳ fetching… " } else { "" },
+            Style::default().fg(Color::Black).bg(YELLOW),
+        ),
     ]);
     f.render_widget(Paragraph::new(line).style(Style::default().bg(Color::Rgb(30, 30, 38))), area);
 }
@@ -556,6 +560,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("B", "branches"),
                 ("c", "commits"),
                 ("t", "tree/flat"),
+                ("r/R", "refresh/fetch"),
                 ("z", "zoom"),
                 ("?", "help"),
                 ("q", "quit"),
@@ -601,7 +606,8 @@ const HELP: &[(&str, &str)] = &[
     ("c", "pick a commit (or working tree / staged / unstaged)"),
     ("B", "compare branches: pick a base, then a branch or the working tree"),
     ("t", "toggle tree / flat file list"),
-    ("r", "refresh"),
+    ("r", "refresh from files (branch views: re-read the branches too)"),
+    ("R", "fetch from remotes in the background, then refresh"),
     ("+ / -", "more / less diff context"),
     ("z", "hide/show file list (zoom)"),
     ("e", "open file in $EDITOR at the cursor line"),

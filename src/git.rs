@@ -176,6 +176,45 @@ impl Repo {
         })
     }
 
+    pub fn has_remotes(&self) -> bool {
+        self.run(&["remote"]).map(|o| !o.trim_ascii().is_empty()).unwrap_or(false)
+    }
+
+    /// `git fetch --all --prune`, ready to run on another thread. It must never
+    /// ask for a password (the terminal is in raw mode): prompts are disabled
+    /// and ssh runs in batch mode unless the user set GIT_SSH_COMMAND.
+    pub fn fetch_command(&self) -> Command {
+        let mut c = self.cmd();
+        c.args(["fetch", "--all", "--prune", "--quiet"])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(std::process::Stdio::null());
+        if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+            c.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+        }
+        c
+    }
+
+    /// Local branches among `names` that are behind their upstream: (branch, upstream, commits behind).
+    pub fn behind_upstream(&self, names: &[&str]) -> Vec<(String, String, String)> {
+        let Ok(out) = self.run(&[
+            "for-each-ref",
+            "--format=%(refname:short)%00%(upstream:short)%00%(upstream:track)",
+            "refs/heads",
+        ]) else {
+            return Vec::new();
+        };
+        String::from_utf8_lossy(&out)
+            .lines()
+            .filter_map(|l| {
+                let mut f = l.split('\0');
+                let (name, up, track) = (f.next()?, f.next()?, f.next()?);
+                // track looks like "[behind 3]" or "[ahead 1, behind 3]".
+                let n = track.split("behind ").nth(1)?.trim_end_matches(']');
+                (names.contains(&name) && !up.is_empty()).then(|| (name.into(), up.into(), n.into()))
+            })
+            .collect()
+    }
+
     /// Local branches (most recently committed first), then remote ones; the
     /// number of local ones; and the current branch if HEAD is on one.
     pub fn branches(&self) -> Result<(Vec<String>, usize, Option<String>)> {

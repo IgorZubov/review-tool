@@ -220,6 +220,8 @@ pub struct App {
     pub editor_request: Option<(String, u32)>,
     pub clipboard_request: Option<String>,
     last_fingerprint: u64,
+    /// A `git fetch` running in the background (R).
+    pub fetching: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
 }
 
 const SCROLLOFF: usize = 3;
@@ -265,6 +267,7 @@ impl App {
             editor_request: None,
             clipboard_request: None,
             last_fingerprint: 0,
+            fetching: None,
         };
         app.reload(true)?;
         Ok(app)
@@ -307,6 +310,98 @@ impl App {
         }
         self.clamp_cursor();
         Ok(true)
+    }
+
+    /// `r`: re-read everything. Branch comparisons are rebuilt from the branch
+    /// names, so a moved branch (and its fork point) is picked up.
+    pub fn refresh(&mut self, note: Option<String>) {
+        if let Some(b) = self.source.branch.clone() {
+            match self.repo.branch_source(&b.base, b.target.as_deref(), b.three_dot) {
+                Ok(src) => self.source = src,
+                Err(e) => return self.error(e.to_string()),
+            }
+        }
+        let before: HashMap<String, u64> = self.files.iter().map(|f| (f.path().to_string(), f.fingerprint())).collect();
+        if let Err(e) = self.reload(true) {
+            return self.error(e.to_string());
+        }
+        let changed = self.files.iter().filter(|f| before.get(f.path()) != Some(&f.fingerprint())).count();
+        let gone = before.keys().filter(|p| !self.files.iter().any(|f| f.path() == p.as_str())).count();
+        let mut msg = match (changed, gone) {
+            (0, 0) => format!("refreshed: no changes ({} files)", self.files.len()),
+            (c, 0) => format!("refreshed: {c} file(s) new or changed"),
+            (0, g) => format!("refreshed: {g} file(s) no longer differ"),
+            (c, g) => format!("refreshed: {c} new or changed, {g} no longer differ"),
+        };
+        if let Some(n) = note {
+            msg = format!("{n} · {msg}");
+        }
+        self.info(msg);
+    }
+
+    /// `R`: fetch from all remotes in the background, then refresh.
+    fn start_fetch(&mut self) {
+        if self.fetching.is_some() {
+            return self.info("fetch already running…");
+        }
+        if !self.repo.has_remotes() {
+            return self.error("no remotes configured; r refreshes from local files");
+        }
+        let mut cmd = self.repo.fetch_command();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = match cmd.output() {
+                Ok(o) if o.status.success() => Ok(()),
+                Ok(o) => Err(String::from_utf8_lossy(&o.stderr)
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("git fetch failed")
+                    .to_string()),
+                Err(e) => Err(format!("git fetch: {e}")),
+            };
+            let _ = tx.send(res);
+        });
+        self.fetching = Some(rx);
+        self.info("fetching from remotes…");
+    }
+
+    /// Called by the event loop: finish a background fetch when it is done.
+    pub fn poll_background(&mut self) {
+        let Some(rx) = &self.fetching else { return };
+        let res = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("git fetch stopped unexpectedly".into()),
+        };
+        self.fetching = None;
+        match res {
+            Ok(()) => {
+                // Fetching updates remote branches only. Point out local branches
+                // in this comparison that are now behind, without touching them.
+                let mut names: Vec<String> = Vec::new();
+                if let Some(b) = &self.source.branch {
+                    names.push(b.base.clone());
+                    names.extend(b.target.clone());
+                }
+                // Working tree / index views are about the current branch.
+                if !matches!(self.source.new, Side::Rev(_))
+                    && let Ok((_, _, Some(cur))) = self.repo.branches()
+                {
+                    names.push(cur);
+                }
+                let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                let behind: Vec<String> = self
+                    .repo
+                    .behind_upstream(&refs)
+                    .into_iter()
+                    .map(|(b, up, n)| format!("{b} is {n} behind {up} (pull, or compare {up} via B)"))
+                    .collect();
+                let note =
+                    if behind.is_empty() { "fetched".to_string() } else { format!("fetched; {}", behind.join("; ")) };
+                self.refresh(Some(note));
+            }
+            Err(e) => self.error(format!("fetch failed: {e}")),
+        }
     }
 
     fn set_source(&mut self, source: Source) {
@@ -1249,13 +1344,8 @@ impl App {
             }
             KeyCode::Char('J') => return self.move_file(1),
             KeyCode::Char('K') => return self.move_file(-1),
-            KeyCode::Char('r') if !ctrl => {
-                match self.reload(true) {
-                    Ok(_) => self.info(format!("refreshed: {} files", self.files.len())),
-                    Err(e) => self.error(e.to_string()),
-                }
-                return;
-            }
+            KeyCode::Char('r') if !ctrl => return self.refresh(None),
+            KeyCode::Char('R') => return self.start_fetch(),
             KeyCode::Char('m') => return self.cycle_mode(),
             KeyCode::Char('c') => return self.commit_picker(),
             KeyCode::Char('B') => return self.open_branch_picker(),

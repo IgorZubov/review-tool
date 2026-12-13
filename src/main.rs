@@ -156,10 +156,14 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App, watch: Opt
             return Ok(());
         }
 
-        let timeout = match watch {
+        let mut timeout = match watch {
             Some(w) => w.saturating_sub(last_watch.elapsed()),
             None => Duration::from_secs(3600),
         };
+        if app.fetching.is_some() {
+            // Wake up regularly to pick up the result of a background fetch.
+            timeout = timeout.min(Duration::from_millis(100));
+        }
         if event::poll(timeout)? {
             // Drain all pending events before redrawing, so holding a key
             // does not build intermediate views.
@@ -173,6 +177,7 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App, watch: Opt
                 }
             }
         }
+        app.poll_background();
         if let Some(w) = watch
             && last_watch.elapsed() >= w
             && app.input.is_none()
